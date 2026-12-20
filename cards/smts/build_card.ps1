@@ -1,13 +1,21 @@
 param(
     [string]$OutputPath = 'simon-smts-card-clean-1800k.bin',
+    [string]$Nasm = '',
+    [string]$Python = '',
     [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $project = Split-Path (Split-Path $here -Parent) -Parent
-$nasm = Join-Path $project 'msys64\usr\bin\nasm.exe'
-$python = Join-Path $project 'msys64\ucrt64\bin\python.exe'
+if (-not $Nasm) {
+    $bundledNasm = Join-Path $project 'msys64\usr\bin\nasm.exe'
+    $Nasm = if (Test-Path -LiteralPath $bundledNasm) { $bundledNasm } else { (Get-Command nasm -ErrorAction Stop).Source }
+}
+if (-not $Python) {
+    $bundledPython = Join-Path $project 'msys64\ucrt64\bin\python.exe'
+    $Python = if (Test-Path -LiteralPath $bundledPython) { $bundledPython } else { (Get-Command python -ErrorAction Stop).Source }
+}
 
 if (-not (Test-Path -LiteralPath $nasm)) { throw "NASM not found: $nasm" }
 if (-not (Test-Path -LiteralPath $python)) { throw "Python not found: $python" }
