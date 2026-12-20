@@ -12,6 +12,7 @@
 #endif
 #define _UNICODE
 #include <winsock2.h>
+#include <mstcpip.h>
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <commctrl.h>
@@ -35,6 +36,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -63,6 +65,7 @@ constexpr int kMailNumber = 5551001;
 constexpr int kDataNumber = 5551000;
 constexpr int kWebNumber = 5551003;
 constexpr int kPagerNumber = 5552000;
+constexpr std::size_t kPageDigits = 32;
 constexpr double kPi = 3.14159265358979323846;
 
 constexpr UINT WM_SWITCH_LOG = WM_APP + 1;
@@ -100,6 +103,28 @@ enum class UnitState { RadioOff, Registered, Originating, Paging, Ringing, Conne
 enum class CallStage { Page, Assign, Alert, Ringing, Connected };
 enum class Service { None, Echo, Mail, Pager, Emergency, Web };
 enum class WirelineState { OnHook, DialTone, Collecting, Calling, Ringing, Connected, Ended };
+enum class PagerStep { Language, Destination, Message };
+enum class PagerPrompt { Destination, Message, Queued, Retry };
+enum class PageResult { Queued, InvalidMessage, Unavailable, NoChannel };
+
+bool decimal_digits(std::string_view input) {
+    return !input.empty() && input.find_first_not_of("0123456789") == input.npos;
+}
+
+int pager_destination(const std::string &input) {
+    if (input.size() != 4 || !decimal_digits(input)) return 0;
+    const int number = std::stoi(input);
+    return number >= kFirstNumber && number <= kLastNumber ? number : 0;
+}
+
+std::string_view pager_recording(const wchar_t *name) {
+    const HMODULE module = GetModuleHandleW(nullptr);
+    const HRSRC resource = FindResourceW(module, name, MAKEINTRESOURCEW(10)); // RCDATA
+    if (!resource) return {};
+    const HGLOBAL data = LoadResource(module, resource);
+    const auto *bytes = static_cast<const char *>(LockResource(data));
+    return bytes ? std::string_view(bytes, SizeofResource(module, resource)) : std::string_view();
+}
 
 struct UiLabel {
     const wchar_t *english;
@@ -251,6 +276,11 @@ struct Client : switch_store::Profile {
     std::string output;
     std::size_t output_position = 0;
     bool transport_failed = false;
+    bool first_line = true;
+    SOCKET sync_peer = INVALID_SOCKET;
+    bool sync_pc = false;
+    std::string sync_token;
+    Clock::time_point sync_deadline{};
     int peer = 0;
     int peer_address = 0;
     UnitState state = UnitState::RadioOff;
@@ -272,6 +302,9 @@ struct Client : switch_store::Profile {
     std::string after_login;
     std::string pager_target;
     std::string pager_message;
+    std::string_view pager_audio;
+    PagerStep pager_step = PagerStep::Language;
+    bool pager_chinese = false;
     DtmfDetector dtmf;
     bool rf_ready = false;
     // The TCP link also carries the independent RJ11/COM2 modem path.  A
@@ -283,6 +316,7 @@ struct Client : switch_store::Profile {
     Clock::time_point wireline_digit_due{};
     DtmfDetector wireline_dtmf;
     FaxLink fax;
+    bool fax_call = false;
     std::uint64_t web_request = 0;
     std::string web_response;
     std::size_t web_position = 0;
@@ -385,10 +419,10 @@ private:
     std::atomic_bool m_running{false};
     std::thread m_thread;
     SOCKET m_listener = INVALID_SOCKET;
-    int m_next_number = kFirstNumber;
     int m_next_voice = kVoiceFirst;
     int m_last_read_number = 0;
     std::map<int, std::unique_ptr<Client>> m_clients;
+    std::map<SOCKET, std::unique_ptr<Client>> m_sync_clients;
     std::vector<Call> m_calls;
 
     mutable std::mutex m_snapshot_mutex;
@@ -448,9 +482,7 @@ private:
         // Reserve disjoint mobile/line pools for the lifetime of this socket.
         // Reinserted accessories retain the same pair, not a global identity
         // across switch restarts or newly established transport sessions.
-        for (int attempt = kFirstNumber; attempt <= kLastNumber; ++attempt) {
-            const int number = m_next_number++;
-            if (m_next_number > kLastNumber) m_next_number = kFirstNumber;
+        for (int number = kFirstNumber; number <= kLastNumber; ++number) {
             if (!m_clients.contains(number)) return number;
         }
         return 0;
@@ -690,9 +722,9 @@ private:
     }
 
     void receive_wireline_voice(Client &source, const std::string &hex) {
-        if (!source.wireline_offhook) return;
+        if (!source.wireline_offhook || source.fax_call) return;
         if (source.wireline_state == WirelineState::Connected) {
-            if (Client *peer = find(source.peer); peer && peer->state == UnitState::Connected)
+            if (Client *peer = find(source.peer); peer && !peer->fax_call && peer->state == UnitState::Connected)
                 send_line(*peer, (peer->wireline_offhook ? "M V Y " : "Y ") + hex);
         } else if (source.wireline_state != WirelineState::DialTone && source.wireline_state != WirelineState::Collecting) {
             return;
@@ -720,13 +752,14 @@ private:
     }
 
     void start_service(Client &source, Service service, int number, bool cellular_web = false, bool rf_bearer = false) {
-        if (cellular_web && source.state != UnitState::Registered) {
+        const bool needs_channel = cellular_web || service == Service::Pager;
+        if (needs_channel && source.state != UnitState::Registered) {
             send_line(source, "B");
             return;
         }
-        const int web_channel = cellular_web ? allocate_channel() : 0;
-        if (cellular_web && !web_channel) {
-            send_line(source, "I 83");
+        const int channel = needs_channel ? allocate_channel() : 0;
+        if (needs_channel && !channel) {
+            send_line(source, service == Service::Pager ? "H" : "I 83");
             return;
         }
         source.service = service;
@@ -744,16 +777,16 @@ private:
             if (cellular_web) {
                 // INT15/A001 originates the RF bearer first. Only the later
                 // bare ATD on COM2 may put the modem into online data mode.
-                source.channel = web_channel;
-                source.sat = std::array<int,3>{5970,6000,6030}[web_channel % 3];
+                source.channel = channel;
+                source.sat = std::array<int,3>{5970,6000,6030}[channel % 3];
                 Call call;
                 call.caller = source.number;
-                call.channel = web_channel;
+                call.channel = channel;
                 call.sat = source.sat;
                 call.stage = CallStage::Connected;
                 m_calls.push_back(std::move(call));
                 send_channel(source);
-                send_line(source, "C");
+                send_line(source, "C D"); // RF connected; COM2 owns this bearer
             } else send_line(source, "M C 2400");
             if (service == Service::Mail) {
                 source.mail_account = {};
@@ -766,14 +799,21 @@ private:
                 "2400 bit/s 数据呼叫：{} -> {}", source.number, number);
         } else if (service == Service::Pager) {
             source.state = UnitState::Connected;
-            source.channel = allocate_channel();
-            source.sat = std::array<int,3>{5970,6000,6030}[source.channel % 3];
-            send_line(source, "D " + std::to_string(source.sid) + " " + std::to_string(source.channel) + " " + std::to_string(source.sat));
+            source.channel = channel;
+            source.sat = std::array<int,3>{5970,6000,6030}[channel % 3];
+            Call call;
+            call.caller = source.number;
+            call.channel = channel;
+            call.sat = source.sat;
+            call.stage = CallStage::Connected;
+            m_calls.push_back(std::move(call));
+            send_channel(source);
             send_line(source, "C");
+            source.pager_step = PagerStep::Language;
+            source.pager_audio = pager_recording(L"PAGER_LANGUAGE");
             source.pager_target.clear();
             source.pager_message.clear();
-            log("Pager IVR answered {}; enter destination#, message# using DTMF",
-                "寻呼语音应答系统已接通 {}，请用 DTMF 输入目标号码和 #，再输入数字消息和 #", source.number);
+            log("Pager menu answered {}", "自助寻呼台已接听 {}", source.number);
         }
         refresh();
     }
@@ -782,8 +822,6 @@ private:
         if (!source.rf_ready) return;
         if (source.state != UnitState::Registered) {
             send_line(source, "B");
-            source.state = UnitState::BusyTone;
-            source.tone_sample = 0;
             log("Emergency call rejected: mobile {} is already in use",
                 "紧急呼叫被拒绝：移动电话 {} 正在通话", source.number);
             refresh();
@@ -794,7 +832,7 @@ private:
         if (!channel) {
             // Even an emergency call still requires an available AMPS forward/
             // reverse voice-channel pair.  Report genuine system congestion.
-            send_line(source, "I 83");
+            send_line(source, "H");
             log("Emergency call failed: no free AMPS voice channel for {}",
                 "紧急呼叫失败：没有可供 {} 使用的 AMPS 话音信道", source.number);
             return;
@@ -860,6 +898,7 @@ private:
         client->peer = 0;
         client->peer_address = 0;
         client->fax = {};
+        client->fax_call = false;
         client->state = client->rf_ready ? UnitState::Registered : UnitState::RadioOff;
         client->channel = client->rf_ready ? kControlChannel : 0;
         client->sat = client->rf_ready ? 6000 : 0;
@@ -878,6 +917,7 @@ private:
             peer->peer = 0;
             peer->peer_address = 0;
             peer->fax = {};
+            peer->fax_call = false;
             peer->state = peer->rf_ready ? UnitState::Registered : UnitState::RadioOff;
             peer->channel = peer->rf_ready ? kControlChannel : 0;
             peer->sat = peer->rf_ready ? 6000 : 0;
@@ -965,25 +1005,23 @@ private:
         return result;
     }
 
-    void deliver_page(int from, int to, const std::string &text) {
+    PageResult deliver_page(int from, int to, const std::string &digits) {
+        if (!decimal_digits(digits) || digits.size() > kPageDigits) {
+            log("Pager message rejected: enter 1 to 32 digits", "寻呼消息被拒绝：请输入 1 至 32 位数字");
+            return PageResult::InvalidMessage;
+        }
         Client *target = find(to);
-        if (!target || !target->rf_ready || wireline_active(*target) || target->state != UnitState::Registered) {
+        if (!target || !target->rf_ready || target->registration == "OFFLINE" ||
+                wireline_active(*target) || target->state != UnitState::Registered) {
             log("Pager destination unavailable: {}",
                 "寻呼目标不可达：{}", to);
-            return;
-        }
-        std::string digits;
-        std::copy_if(text.begin(), text.end(), std::back_inserter(digits), [](unsigned char ch) { return std::isdigit(ch); });
-        if (digits.empty()) {
-            log("Pager message rejected: enter one or more content digits",
-                "寻呼消息被拒绝：内容至少需要一位数字");
-            return;
+            return PageResult::Unavailable;
         }
         const int channel = allocate_channel();
         if (!channel) {
             log("Pager delivery failed: no free AMPS voice channel",
                 "寻呼投递失败：没有空闲的 AMPS 话音信道");
-            return;
+            return PageResult::NoChannel;
         }
         const int sat = std::array<int,3>{5970,6000,6030}[channel % 3];
         target->peer = kPagerNumber;
@@ -1006,33 +1044,66 @@ private:
         else
             log("Network pager request -> {}, content digits: {}", "网络寻呼请求 -> {}，数字内容：{}", to, digits);
         refresh();
+        return PageResult::Queued;
+    }
+
+    static void play_pager_prompt(Client &client, PagerPrompt prompt) {
+        static constexpr const wchar_t *recordings[][4] = {
+            {L"PAGER_EN_NUMBER", L"PAGER_EN_MESSAGE", L"PAGER_EN_OK", L"PAGER_EN_RETRY"},
+            {L"PAGER_ZH_NUMBER", L"PAGER_ZH_MESSAGE", L"PAGER_ZH_OK", L"PAGER_ZH_RETRY"},
+        };
+        client.pager_audio = pager_recording(recordings[client.pager_chinese][int(prompt)]);
     }
 
     void pager_digit(Client &client, char digit) {
-        const bool collecting_target = client.pager_target.empty() ||
-            (client.pager_message.empty() && client.service_input != "message");
-        std::string &field = collecting_target ? client.pager_target : client.pager_message;
-        if (digit != '#') {
-            field.push_back(digit);
+        if (client.pager_step == PagerStep::Language) {
+            if (digit != '1' && digit != '2') return;
+            client.pager_chinese = digit == '2';
+            client.pager_step = PagerStep::Destination;
+            play_pager_prompt(client, PagerPrompt::Destination);
             return;
         }
-        if (collecting_target) {
-            client.service_input = "message";
-            log("Pager IVR destination accepted: {}",
-                "寻呼语音应答系统已接受目标号码 {}", client.pager_target);
+        if (digit == '*') {
+            client.pager_step = PagerStep::Destination;
+            client.pager_target.clear();
+            client.pager_message.clear();
+            play_pager_prompt(client, PagerPrompt::Destination);
             return;
         }
-        int target = 0;
-        try { target = std::stoi(client.pager_target); } catch (...) { }
-        deliver_page(client.number, target, client.pager_message);
+        const bool destination = client.pager_step == PagerStep::Destination;
+        std::string &input = destination ? client.pager_target : client.pager_message;
+        const std::size_t max_digits = destination ? 4 : kPageDigits;
+        if (digit >= '0' && digit <= '9') {
+            // Keep one excess digit so overlong input is rejected, not truncated.
+            if (input.size() <= max_digits) input.push_back(digit);
+            return;
+        }
+        if (digit != '#') return;
+        if (destination) {
+            if (!pager_destination(input)) {
+                input.clear();
+                play_pager_prompt(client, PagerPrompt::Retry);
+                return;
+            }
+            client.pager_step = PagerStep::Message;
+            play_pager_prompt(client, PagerPrompt::Message);
+            return;
+        }
+        if (input.empty() || input.size() > max_digits) {
+            input.clear();
+            play_pager_prompt(client, PagerPrompt::Message);
+            return;
+        }
+        const auto result = deliver_page(client.number, pager_destination(client.pager_target), input);
         client.pager_target.clear();
         client.pager_message.clear();
-        client.service_input.clear();
+        client.pager_step = PagerStep::Destination;
+        play_pager_prompt(client, result == PageResult::Queued ? PagerPrompt::Queued : PagerPrompt::Retry);
     }
 
     void receive_voice(Client &source, const std::string &hex) {
-        if (source.state != UnitState::Connected) return;
-        if (Client *peer = find(source.peer); peer && peer->state == UnitState::Connected)
+        if (source.state != UnitState::Connected || source.fax_call) return;
+        if (Client *peer = find(source.peer); peer && !peer->fax_call && peer->state == UnitState::Connected)
             send_line(*peer, (peer->wireline_offhook ? "M V Y " : "Y ") + hex);
         const auto pcm = decode_hex(hex);
         for (char digit : source.dtmf.push(pcm)) {
@@ -1144,6 +1215,51 @@ private:
         }
     }
 
+    std::string pager_page(Client &sender, const simon_weber::RequestFrame &request) {
+        const char *notice = "The receiving Simon needs Phone Power and Accept Pages enabled.";
+        unsigned status = 200;
+        const char *reason = "OK";
+        if (request.method == "POST") {
+            const auto fields = simon_weber::form_fields(request.body);
+            if (!fields || fields->size() != 2 || !fields->contains("to") || !fields->contains("digits") ||
+                    !pager_destination(fields->at("to")) || !decimal_digits(fields->at("digits")) ||
+                    fields->at("digits").size() > kPageDigits) {
+                notice = "Use a Simon number from 1001 to 1999 and a message of 1 to 32 digits.";
+                status = 400;
+                reason = "Invalid page";
+            } else {
+                switch (deliver_page(sender.number, pager_destination(fields->at("to")), fields->at("digits"))) {
+                case PageResult::Queued:
+                    notice = "Page queued. The receiving Simon still needs to answer automatically.";
+                    break;
+                case PageResult::Unavailable:
+                    notice = "Simon is offline or busy. Check the number and try again.";
+                    status = 409;
+                    reason = "Recipient unavailable";
+                    break;
+                case PageResult::NoChannel:
+                    notice = "No paging channel is available. Try again shortly.";
+                    status = 503;
+                    reason = "No paging channel";
+                    break;
+                case PageResult::InvalidMessage:
+                    notice = "Enter a message of 1 to 32 digits.";
+                    status = 400;
+                    reason = "Invalid page";
+                    break;
+                }
+            }
+        }
+        return simon_weber::response(status, reason,
+            std::string("<html><head><title>Simon Pager</title></head><body><h1>Simon Pager</h1><p>") + notice +
+            "</p><form action='http://simon.local/pager' method='POST'>"
+            "<p>Simon number <input name='to' maxlength='4'></p>"
+            "<p>Message digits <input name='digits' maxlength='32'></p>"
+            "<p><input type='submit' value='Send Page'></p></form>"
+            "<p><a href='http://simon.local/'>Home</a></p></body></html>", "text/html; charset=us-ascii",
+            false, "http://simon.local/pager");
+    }
+
     void receive_web(Client &client, const std::vector<std::uint8_t> &bytes) {
         // One bounded HTTP request at a time. The real guest consumes the
         // preceding Content-Length before it issues another navigation.
@@ -1158,7 +1274,15 @@ private:
             return;
         }
         if (frame.state != simon_weber::FrameState::Complete) return;
-        if (simon_weber::lower(frame.url) == "http://simon.local/register") {
+        const auto url = simon_weber::lower(frame.url);
+        if (url == "http://simon.local/pager") {
+            client.service_input.clear();
+            client.web_position = 0;
+            client.web_due = Clock::now();
+            client.web_response = pager_page(client, frame);
+            return;
+        }
+        if (url == "http://simon.local/register") {
             client.service_input.clear();
             client.web_position = 0;
             client.web_due = Clock::now();
@@ -1300,6 +1424,13 @@ private:
         link.requested_chunk = false;
     }
 
+    static void disable_fax_voice(Client &unit, Client &peer) {
+        if (unit.fax_call) return;
+        unit.fax_call = peer.fax_call = true;
+        send_line(unit, "M F MODE");
+        send_line(peer, "M F MODE");
+    }
+
     void fax_control(Client &unit, const std::string &op) {
         Client *peer = find(unit.peer);
         if (!peer || peer->peer != unit.number || unit.state != UnitState::Connected ||
@@ -1313,6 +1444,7 @@ private:
         const bool sending = !receiver.incoming.empty() && !receiver.incoming.back().complete;
         if (op.starts_with("TX ") && valid_fax_mode(op.substr(3)) && !sending &&
                 receiver.incoming.size() < 16) {
+            disable_fax_voice(unit, *peer);
             receiver.incoming.push_back({op.substr(3), {}, false});
             send_line(unit, "M F READY");
             pump_fax(*peer);
@@ -1333,6 +1465,7 @@ private:
             return;
         }
         if (op.starts_with("RX ") && valid_fax_mode(op.substr(3)) && unit.fax.receive_mode.empty()) {
+            disable_fax_voice(unit, *peer);
             unit.fax.receive_mode = op.substr(3);
             pump_fax(unit);
             return;
@@ -1546,7 +1679,11 @@ private:
         std::vector<int> completed_pages;
         for (auto &[number, holder] : m_clients) {
             Client &client = *holder;
-            if (client.wireline_offhook && client.wireline_state == WirelineState::DialTone)
+            if (client.service == Service::Pager && !client.pager_audio.empty()) {
+                const auto packet = client.pager_audio.substr(0, 160); // 20 ms at 8 kHz
+                send_line(client, "Y " + encode_hex(packet));
+                client.pager_audio.remove_prefix(packet.size());
+            } else if (client.wireline_offhook && client.wireline_state == WirelineState::DialTone)
                 send_tone(client, 350, 440, 8000, 8000);
             else if (client.state == UnitState::BusyTone) send_tone(client, 480, 620, 4000, 8000);
             else if (client.state == UnitState::Ringing) {
@@ -1709,6 +1846,10 @@ private:
             ioctlsocket(socket, FIONBIO, &nonblocking);
             BOOL no_delay = TRUE;
             setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&no_delay), sizeof(no_delay));
+            // Detect network loss even when a powered-down handset cannot send FIN.
+            tcp_keepalive keepalive{1, 15000, 5000};
+            DWORD returned = 0;
+            WSAIoctl(socket, SIO_KEEPALIVE_VALS, &keepalive, sizeof(keepalive), nullptr, 0, &returned, nullptr, nullptr);
             auto client = std::make_unique<Client>();
             client->socket = socket;
             client->number = allocate_number();
@@ -1734,6 +1875,79 @@ private:
                 "Simon 已连接：移动号码 {}，固定号码 {}，射频模块已关闭，电话线尚未接入", number, m_clients[number]->wireline_number);
             refresh();
         }
+    }
+
+    bool start_sync_relay(int number, std::string_view line) {
+        const bool pc = line.starts_with("SYNC PC ");
+        if (!pc && !line.starts_with("SYNC SIMON ")) return false;
+        const std::string_view token = line.substr(pc ? 8 : 11);
+        if (token.size() != 32 || token.find_first_not_of("0123456789abcdef") != std::string_view::npos
+                || m_sync_clients.size() >= 32) return false;
+
+        auto partner = std::find_if(m_sync_clients.begin(), m_sync_clients.end(), [&](const auto &entry) {
+            return entry.second->sync_token == token && entry.second->sync_pc != pc
+                    && entry.second->sync_peer == INVALID_SOCKET;
+        });
+        if (std::any_of(m_sync_clients.begin(), m_sync_clients.end(), [&](const auto &entry) {
+            return entry.second->sync_token == token && entry.second->sync_pc == pc;
+        })) return false;
+
+        auto node = m_clients.extract(number);
+        auto client = std::move(node.mapped());
+        client->sync_pc = pc;
+        client->sync_token = token;
+        client->sync_deadline = Clock::now() + 90s;
+        if (partner != m_sync_clients.end()) {
+            client->sync_peer = partner->first;
+            partner->second->sync_peer = client->socket;
+            send_line(*client, "OK");
+            send_line(*partner->second, "OK");
+            log("Link PC serial relay paired", "Link PC 串口中继已配对");
+        }
+        const SOCKET socket = client->socket;
+        m_sync_clients.emplace(socket, std::move(client));
+        refresh();
+        return true;
+    }
+
+    void close_sync_relay(SOCKET socket) {
+        auto endpoint = m_sync_clients.find(socket);
+        if (endpoint == m_sync_clients.end()) return;
+        const SOCKET peer = endpoint->second->sync_peer;
+        closesocket(socket);
+        m_sync_clients.erase(endpoint);
+        if (peer != INVALID_SOCKET) {
+            closesocket(peer);
+            m_sync_clients.erase(peer);
+        }
+    }
+
+    void service_sync_relays() {
+        std::vector<SOCKET> closed;
+        std::array<char, 4096> buffer{};
+        for (auto &[socket, client] : m_sync_clients) {
+            const auto peer = m_sync_clients.find(client->sync_peer);
+            if (peer == m_sync_clients.end() && Clock::now() >= client->sync_deadline) {
+                closed.push_back(socket);
+                continue;
+            }
+            const int received = recv(socket, buffer.data(), int(buffer.size()), 0);
+            if (received > 0) client->input.append(buffer.data(), std::size_t(received));
+            else if (received == 0 || WSAGetLastError() != WSAEWOULDBLOCK) {
+                closed.push_back(socket);
+                continue;
+            }
+            if (!client->input.empty()) {
+                if (peer == m_sync_clients.end() || peer->second->output.size() + client->input.size() > 64 * 1024) {
+                    closed.push_back(socket);
+                    continue;
+                }
+                peer->second->output.append(client->input);
+                client->input.clear();
+            }
+            if (client->transport_failed || !flush_client(*client)) closed.push_back(socket);
+        }
+        for (SOCKET socket : closed) close_sync_relay(socket);
     }
 
     void read_clients() {
@@ -1763,9 +1977,15 @@ private:
                 if (newline == std::string::npos) break;
                 const std::string line = trim(client->input.substr(0, newline));
                 client->input.erase(0, newline + 1);
-                if (!line.empty()) route_line(*client, line);
+                if (line.empty()) continue;
+                if (std::exchange(client->first_line, false) && line.starts_with("SYNC ")) {
+                    if (!start_sync_relay(number, line)) closed.push_back(number);
+                    client = nullptr;
+                    break;
+                }
+                route_line(*client, line);
             }
-            if (client->input.size() > 1024 * 1024) closed.push_back(number);
+            if (client && client->input.size() > 1024 * 1024) closed.push_back(number);
         }
         if (!order.empty()) m_last_read_number = order.front();
         std::sort(closed.begin(), closed.end());
@@ -1791,6 +2011,10 @@ private:
             if (client->input.find('\n') != std::string::npos) return;
             FD_SET(client->socket, &readable);
             if (client->output_position < client->output.size()) FD_SET(client->socket, &writable);
+        }
+        for (const auto &[socket, client] : m_sync_clients) {
+            FD_SET(socket, &readable);
+            if (!client->output.empty()) FD_SET(socket, &writable);
         }
         // GUI actions are queued from another thread, so poll them at least
         // every 5 ms even when no network socket is ready.
@@ -1833,6 +2057,7 @@ private:
         while (m_running) {
             accept_clients();
             read_clients();
+            service_sync_relays();
             process_actions();
             process_wireline_dialling();
             process_calls();
@@ -1854,6 +2079,8 @@ private:
         }
         for (auto &[number, client] : m_clients) closesocket(client->socket);
         m_clients.clear();
+        for (const auto &[socket, client] : m_sync_clients) closesocket(socket);
+        m_sync_clients.clear();
         if (m_listener != INVALID_SOCKET) closesocket(m_listener);
         m_listener = INVALID_SOCKET;
         WSACleanup();

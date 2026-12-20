@@ -135,7 +135,7 @@ def run_tests(port, origin_port):
         web.send("M H")
         web.wait_for("M H")
         web.send("O 5551003")
-        _, control = web.wait_for("C")
+        _, control = web.wait_for("C D")
         assert any(line.startswith("D 1 ") and " 334 " not in line for line in control)
         assert not any(line.startswith("M C") for line in control), "RF origination prematurely put COM2 online"
         send_request(web, "http://simon.local/test")

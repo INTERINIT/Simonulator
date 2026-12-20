@@ -175,30 +175,6 @@ inline std::string inbox(const Account &user, int id) {
     return "+OK " + std::to_string(count) + "\r\n" + lines + ".";
 }
 
-inline int hex_digit(char digit) {
-    if (digit >= '0' && digit <= '9') return digit - '0';
-    if (digit >= 'a' && digit <= 'f') return digit - 'a' + 10;
-    if (digit >= 'A' && digit <= 'F') return digit - 'A' + 10;
-    return -1;
-}
-
-inline std::string decode_field(const std::string &encoded) {
-    std::string value;
-    for (size_t i = 0; i < encoded.size(); ++i) {
-        if (encoded[i] != '%') {
-            value += encoded[i] == '+' ? ' ' : encoded[i];
-            continue;
-        }
-        if (i + 2 >= encoded.size()) return {};
-        const int high = hex_digit(encoded[i + 1]);
-        const int low = hex_digit(encoded[i + 2]);
-        if (high < 0 || low < 0) return {};
-        value += char(high * 16 + low);
-        i += 2;
-    }
-    return value;
-}
-
 struct RegistrationResult {
     std::string response;
     bool created = false;
@@ -214,17 +190,10 @@ inline RegistrationResult registration(const simon_weber::RequestFrame &frame) {
             "Password <input type='password' name='password'><input type='submit' value='Register'>"
             "</form></body></html>", "text/html")};
     }
-    std::map<std::string, std::string> fields;
-    std::istringstream body(frame.body);
-    std::string pair;
-    while (std::getline(body, pair, '&')) {
-        const auto separator = pair.find('=');
-        if (separator == pair.npos ||
-                !fields.emplace(pair.substr(0, separator), decode_field(pair.substr(separator + 1))).second) {
-            return {simon_weber::framing_error(400)};
-        }
-    }
-    if (fields.size() == 2 && create(fields["user"], fields["password"])) {
+    const auto fields = simon_weber::form_fields(frame.body);
+    if (!fields) return {simon_weber::framing_error(400)};
+    if (fields->size() == 2 && fields->contains("user") && fields->contains("password") &&
+            create(fields->at("user"), fields->at("password"))) {
         return {simon_weber::response(200, "OK", "<html><body>Account created.</body></html>", "text/html"), true};
     }
     return {simon_weber::response(400, "Registration failed",

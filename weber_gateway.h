@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -69,6 +70,38 @@ inline bool decimal_value(const std::string &text, std::size_t &value) {
         value = value * 10 + (ch - '0');
     }
     return true;
+}
+
+inline int hex_digit(char digit) {
+    if (digit >= '0' && digit <= '9') return digit - '0';
+    if (digit >= 'a' && digit <= 'f') return digit - 'a' + 10;
+    if (digit >= 'A' && digit <= 'F') return digit - 'A' + 10;
+    return -1;
+}
+
+inline std::optional<std::map<std::string, std::string>> form_fields(const std::string &body) {
+    std::map<std::string, std::string> fields;
+    std::istringstream stream(body);
+    std::string pair;
+    while (std::getline(stream, pair, '&')) {
+        const auto separator = pair.find('=');
+        if (separator == pair.npos || separator == 0) return {};
+        std::string value;
+        for (std::size_t pos = separator + 1; pos < pair.size(); ++pos) {
+            if (pair[pos] == '%') {
+                if (pos + 2 >= pair.size()) return {};
+                const int high = hex_digit(pair[pos + 1]);
+                const int low = hex_digit(pair[pos + 2]);
+                if (high < 0 || low < 0) return {};
+                value += char(high * 16 + low);
+                pos += 2;
+            } else {
+                value += pair[pos] == '+' ? ' ' : pair[pos];
+            }
+        }
+        if (!fields.emplace(pair.substr(0, separator), std::move(value)).second) return {};
+    }
+    return fields;
 }
 
 // One shared, strict HTTP/1.x boundary checker for both modem bearers and
@@ -454,10 +487,11 @@ inline std::string fetch(const std::string &wire_request, WebSession *persistent
         if (frame.method != "GET") return framing_error(405);
         std::string body;
         unsigned status = 200;
-        if (path == L"/" || path == L"/index.html")
-            body = "<html><head><title>SimonWeber Home</title></head><body>"
-                "<h1>SimonWeber</h1><p>Welcome to the Simon web gateway.</p>"
-                "<p>This page arrived through the 2400 bit/s modem.</p>"
+        if (path == L"/" || path == L"/index.html" || path == L"/directory")
+            body = "<html><head><title>Simon Web Directory</title></head><body>"
+                "<h1>Simon Web Directory</h1>"
+                "<p><a href=\"http://simon.local/register\">Register a Simon Mail mailbox</a></p>"
+                "<p><a href=\"http://simon.local/pager\">Send a numeric page</a></p>"
                 "<p><a href=\"http://simon.local/about\">About this browser</a></p>"
                 "<p><a href=\"http://simon.local/test\">Link test</a></p></body></html>";
         else if (path == L"/about")

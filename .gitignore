@@ -1,0 +1,8 @@
+build/
+releases/
+test-output/
+__pycache__/
+*.exe
+*.sqlite3*
+*.log
+*.ini

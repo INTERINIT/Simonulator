@@ -423,6 +423,11 @@ def test_fax_bearer(source, target):
     source.wait_for("M F READY")
     target.send("M F RX M96")
     target.wait_for("M F START")
+    microphone = "Y " + (bytes(range(160)).hex().upper())
+    source.send(microphone)
+    target.send(microphone)
+    assert microphone not in target.drain(0.12), "Fax sender's microphone reached the recipient"
+    assert microphone not in source.drain(0.12), "Fax recipient's microphone reached the sender"
     target.send("M F NEXT")
     page = bytes(range(256)) * 128
     blocks = [page[i:i + 64].hex().upper() for i in range(0, len(page), 64)]

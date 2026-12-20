@@ -3,3 +3,4 @@
 *.bat text eol=crlf
 *.cpp text eol=lf
 *.lay text eol=lf
+*.pcm -text
