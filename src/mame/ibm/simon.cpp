@@ -16,6 +16,7 @@
 ***************************************************************************/
 
 #include "emu.h"
+#include "emuopts.h"
 
 #include "cpu/nec/nec.h"
 #include "bus/pccard/pccard.h"
@@ -40,18 +41,83 @@
 
 #include "ibmsimon.lh"
 
+#include <cmath>
 #include <cstdio>
 #include <span>
 
-#if defined(__ANDROID__)
-extern "C" bool simon_android_battery_low();
-extern "C" int16_t simon_android_microphone_sample(bool active);
-extern "C" void simon_android_close_microphone();
-#elif defined(_WIN32)
+#if defined(_WIN32)
 extern bool osd_windows_battery_low();
 #endif
 
+class simon_buzzer_device;
+DECLARE_DEVICE_TYPE(SIMON_BUZZER, simon_buzzer_device)
+
+class simon_buzzer_device : public device_t, public device_sound_interface
+{
+public:
+	simon_buzzer_device(const machine_config &config, const char *tag, device_t *owner, u32 clock = 0)
+		: device_t(config, SIMON_BUZZER, tag, owner, clock)
+		, device_sound_interface(config, *this)
+	{
+	}
+
+protected:
+	void device_start() override
+	{
+		stream_alloc(1, 1, SAMPLE_RATE_OUTPUT_ADAPTIVE);
+	}
+
+	void device_reset() override
+	{
+		m_previous = m_in_phase = m_quadrature = 0.0;
+	}
+
+	void device_post_load() override
+	{
+		// The acoustic response dies out within milliseconds. Clear it on
+		// load so save states from before the filter remain usable.
+		device_reset();
+	}
+
+	void sound_stream_update(sound_stream &stream) override
+	{
+		// The recorded unit rings near 3 kHz. Each edge excites that mode;
+		// the acoustic tail decays after the last PIT transition.
+		const double rate = stream.sample_rate();
+		const double angle = 2.0 * 3.14159265358979323846 * 3000.0 / rate;
+		const double radius = std::exp(-1.0 / (0.00125 * rate));
+		const double real = radius * std::cos(angle);
+		const double imag = radius * std::sin(angle);
+		for (int i = 0; i < stream.samples(); ++i)
+		{
+			const double input = stream.get(0, i);
+			const double next_in_phase = real * m_in_phase - imag * m_quadrature + (input - m_previous);
+			m_quadrature = imag * m_in_phase + real * m_quadrature;
+			m_in_phase = next_in_phase;
+			m_previous = input;
+			const double output = 0.36 * input + 1.2 * m_quadrature;
+			// Keep sustained tones at resonance from clipping the mixer.
+			const double excess = std::abs(output) - 0.65;
+			stream.put(0, i, excess > 0.0 ? std::copysign(0.65 + 0.30 * excess / (0.30 + excess), output) : output);
+		}
+	}
+
+private:
+	double m_previous = 0.0;
+	double m_in_phase = 0.0;
+	double m_quadrature = 0.0;
+};
+
+DEFINE_DEVICE_TYPE(SIMON_BUZZER, simon_buzzer_device, "simon_buzzer", "Simon buzzer response")
+
 namespace {
+
+constexpr offs_t bios_lcd_contrast = 0xef09c; // EF00:009C
+constexpr u8 lcd_min_contrast = 4;
+constexpr u8 lcd_max_contrast = 59;
+constexpr u8 lcd_default_contrast = 0x20;
+
+constexpr bool show_pen_cursor = true;
 
 int hex_nibble(u8 character)
 {
@@ -113,13 +179,6 @@ public:
 protected:
 	virtual void machine_start() override;
 	virtual void machine_reset() override;
-#ifdef __ANDROID__
-	virtual void device_stop() override
-	{
-		simon_android_close_microphone();
-		driver_device::device_stop();
-	}
-#endif
 
 private:
 	required_device<v30_device> m_maincpu;
@@ -197,7 +256,7 @@ private:
 	u8 m_touch_packet_size = 0;
 	u8 m_touch_packet_pos = 0;
 	u8 m_board_data_latch = 0xff;
-	u8 m_lcd_contrast = 32;
+	u8 m_lcd_contrast = lcd_default_contrast;
 	u8 m_touch_control = 0;
 	u16 m_last_pen_x = 0xffff;
 	u16 m_last_pen_y = 0xffff;
@@ -233,6 +292,7 @@ private:
 	bool m_modem_dialing = false;
 	bool m_modem_rf_bearer = false;
 	bool m_modem_voice = false;
+	bool m_fax_voice_blocked = false;
 	bool m_modem_line_offhook = false;
 	bool m_modem_jack_connected = false;
 	bool m_modem_ring_indicator = false;
@@ -278,6 +338,7 @@ private:
 	bool m_rf_ready_announced = false;
 	bool m_main_power = true;
 	bool m_phone_power = false;
+	attotime m_rf_supply_low_since = attotime::never;
 	bool m_phone_call = false;
 	bool m_phone_ring = false;
 	bool m_phone_muted = false;
@@ -372,11 +433,13 @@ private:
 	void keyboard_clock_w(int state);
 	void keyboard_data_w(int state);
 	void keyboard_postload();
+	u8 external_connector_type() const;
 	u8 external_accessory_id() const;
 	u8 parallel_r(offs_t offset);
 	void parallel_w(offs_t offset, u8 data);
 	u8 touch_data_r();
 	void touch_data_w(u8 data);
+	u8 side_buttons_r() const;
 	u8 external_buttons_r();
 	u8 touch_control_r();
 	void touch_control_w(u8 data);
@@ -390,9 +453,11 @@ private:
 	void uart_rx_byte(u8 data);
 	void sio1_update_irq();
 	void sio1_rx_byte(u8 data);
+	void sio1_queue_rx_byte(u8 data);
 	void rf_status_response(u8 query, u16 value);
 	void rf_receive_byte(u8 data);
 	void rf_power_off();
+	void rf_update_supply();
 	void modem_receive_byte(u8 data);
 	void modem_send_data(u8 data);
 	void modem_execute_command();
@@ -406,6 +471,8 @@ private:
 	void cellular_link_output(u8 data);
 	void cellular_link_text(std::string_view text);
 	void rf_handset_command(u8 command);
+	void rf_start_dtmf(char digit);
+	bool rf_emergency_dial() const;
 	void rf_schedule_event(u8 phase, u8 ticks);
 	void cellular_link_command();
 	void cellular_report_network();
@@ -420,6 +487,7 @@ private:
 	TIMER_CALLBACK_MEMBER(modem_escape_timeout);
 	TIMER_CALLBACK_MEMBER(sio1_rx_irq);
 	TIMER_CALLBACK_MEMBER(sio1_tx_done);
+	rgb_t lcd_glass_color() const;
 	u32 screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect);
 };
 
@@ -606,6 +674,7 @@ void ibmsimon_state::machine_start()
 	timer_alloc(FUNC(ibmsimon_state::battery_sample), this)->adjust(attotime::from_seconds(1), 0, attotime::from_seconds(1));
 	m_rtc_timer->adjust(attotime::from_seconds(1), 0, attotime::from_seconds(1));
 	machine().save().register_postload(save_prepost_delegate(FUNC(ibmsimon_state::rtc_update_irq), this));
+	machine().save().register_postload(save_prepost_delegate(FUNC(ibmsimon_state::rf_update_supply), this));
 	machine().save().register_postload(save_prepost_delegate(FUNC(ibmsimon_state::keyboard_postload), this));
 	m_touch_timer = timer_alloc(FUNC(ibmsimon_state::touch_tick), this);
 	m_touch_timer->adjust(attotime::from_hz(1000), 0, attotime::from_hz(1000));
@@ -624,8 +693,8 @@ void ibmsimon_state::machine_start()
 
 	// MAME hides a captured host cursor; keep its LCD-space pen pointer visible.
 	auto &pointer = machine().crosshair().get_crosshair(0);
-	pointer.set_mode(CROSSHAIR_VISIBILITY_ON);
-	pointer.set_visible(true);
+	pointer.set_mode(show_pen_cursor ? CROSSHAIR_VISIBILITY_ON : CROSSHAIR_VISIBILITY_OFF);
+	pointer.set_visible(show_pen_cursor);
 }
 
 void ibmsimon_state::machine_reset()
@@ -684,7 +753,7 @@ void ibmsimon_state::machine_reset()
 	m_keyboard_clock = true;
 	m_keyboard_data = true;
 	m_mb->m_pic8259->ir1_w(0);
-	m_keyboard->set_connected(m_external_connector->read() == EXTERNAL_XT);
+	m_keyboard->set_connected(external_connector_type() == EXTERNAL_XT);
 	m_keyboard->data_write(1);
 	m_keyboard->clock_write(0);
 	m_pcmcia_bvd_irq = 0;
@@ -707,7 +776,7 @@ void ibmsimon_state::machine_reset()
 	// active-low green system LED, so the lamp remains dark until firmware
 	// reaches the normal power-on sequence and explicitly asserts it.
 	m_board_data_latch = 0xff;
-	m_lcd_contrast = 32;
+	m_lcd_contrast = lcd_default_contrast;
 	m_touch_control = 0;
 	m_last_pen_x = 0xffff;
 	m_last_pen_y = 0xffff;
@@ -747,6 +816,7 @@ void ibmsimon_state::machine_reset()
 	m_modem_dialing = false;
 	m_modem_rf_bearer = false;
 	m_modem_voice = false;
+	m_fax_voice_blocked = false;
 	m_modem_line_offhook = false;
 	m_modem_jack_connected = false;
 	m_modem_ring_indicator = false;
@@ -781,6 +851,7 @@ void ibmsimon_state::machine_reset()
 	m_rf_ready_announced = false;
 	m_main_power = true;
 	m_phone_power = false;
+	m_rf_supply_low_since = attotime::never;
 	m_phone_call = false;
 	m_phone_ring = false;
 	m_phone_muted = false;
@@ -1483,8 +1554,7 @@ void ibmsimon_state::vg230_data_w(u8 data)
 		// timer and peripheral context.  Stop the CPU only at its explicit
 		// SUSPEND command, never at the host-key edge.
 		m_vg230_regs[0xc0] = (m_vg230_regs[0xc0] & 0xfc) | (data & 3);
-		if (!BIT(m_vg230_regs[0xc6 + (data & 3)], 7))
-			rf_power_off();
+		rf_update_supply();
 		if ((data & 3) == 3)
 		{
 			m_main_power = false;
@@ -1511,15 +1581,15 @@ void ibmsimon_state::vg230_data_w(u8 data)
 	if (m_vg230_index == 0x33 && !BIT(m_vg230_regs[0x33], 2) && BIT(data, 2))
 		m_lcd_contrast = (m_lcd_contrast - 1) & 63;
 	if (m_vg230_index == 0xc6 && !BIT(m_vg230_regs[0xc6], 0) && BIT(data, 0) && BIT(m_vg230_regs[0x33], 2))
-		m_lcd_contrast = 32;
+		m_lcd_contrast = lcd_default_contrast;
 	m_vg230_regs[m_vg230_index] = data;
 	// Simon BIOS INT15/A004 and A005 set/clear VP7 in all four PMU power
 	// tables to supply/cut the RF deck.  RJ11 switchover uses A005 without
 	// transmitting 8Ch, so serial commands alone cannot model its power.
 	// Only the active state's table drives the pin.  Raising it supplies the
 	// deck but does not register it: the native 7Fh command is still required.
-	if (m_vg230_index == 0xc6 + (m_vg230_regs[0xc0] & 3) && !BIT(data, 7))
-		rf_power_off();
+	if (m_vg230_index == 0xc6 + (m_vg230_regs[0xc0] & 3))
+		rf_update_supply();
 	if (m_vg230_index == 0x01)
 		update_cpu_clock();
 	if (m_vg230_index == 0x20 || m_vg230_index == 0x23)
@@ -1645,7 +1715,7 @@ void ibmsimon_state::keyboard_clock_w(int state)
 {
 	const bool falling = m_keyboard_clock && !state;
 	m_keyboard_clock = bool(state);
-	if (!falling || m_external_connector->read() != EXTERNAL_XT ||
+	if (!falling || external_connector_type() != EXTERNAL_XT ||
 		(m_vg230_regs[0x08] & 0x0c) != 0x08 || !BIT(m_ppi_b, 6) ||
 		BIT(m_ppi_b, 7) || m_keyboard_pending)
 		return;
@@ -1682,7 +1752,7 @@ void ibmsimon_state::keyboard_postload()
 {
 	// Configuration switches are external to save states.  If the physical
 	// accessory changed since the snapshot, do not restore a phantom keyboard.
-	const bool connected = m_external_connector->read() == EXTERNAL_XT;
+	const bool connected = external_connector_type() == EXTERNAL_XT;
 	if (m_keyboard->connected() != connected)
 	{
 		m_keyboard_shift = 0;
@@ -1691,6 +1761,11 @@ void ibmsimon_state::keyboard_postload()
 	m_keyboard->clock_write(BIT(m_ppi_b, 6));
 	m_keyboard->data_write(!m_keyboard_pending);
 	m_mb->m_pic8259->ir1_w(m_keyboard_pending);
+}
+
+u8 ibmsimon_state::external_connector_type() const
+{
+	return m_external_connector->read();
 }
 
 u8 ibmsimon_state::external_accessory_id() const
@@ -1702,7 +1777,8 @@ u8 ibmsimon_state::external_accessory_id() const
 	// Combining its keyboard ID0 pull-down with the service manual's GPIO
 	// names yields 6, which this ROM uses to boot a service card (BFBB/F8FF9).
 	// Do not guess another resistor pattern or patch the ROM to suppress that.
-	return m_external_connector->read() == EXTERNAL_RJ11 ? 0 : 7;
+	const u8 connector = external_connector_type();
+	return connector == EXTERNAL_RJ11 ? 0 : 7;
 }
 
 void ibmsimon_state::ppi_b_w(u8 data)
@@ -1810,6 +1886,11 @@ void ibmsimon_state::sio1_rx_byte(u8 data)
 	if (m_phone_ring || m_phone_call)
 		logerror("Simon RF receive %02X ring=%d call=%d state=%02X phase=%u ticks=%u queue=%u\n",
 			data, m_phone_ring, m_phone_call, m_rf_call_state, m_rf_event_phase, m_rf_event_ticks, m_sio1_rx_count);
+	sio1_queue_rx_byte(data);
+}
+
+void ibmsimon_state::sio1_queue_rx_byte(u8 data)
+{
 	if (m_sio1_rx_count >= m_sio1_rx.size())
 		return;
 	const bool was_empty = !m_sio1_rx_count;
@@ -1819,6 +1900,7 @@ void ibmsimon_state::sio1_rx_byte(u8 data)
 	if (was_empty)
 		m_sio1_rx_irq_timer->adjust(attotime::from_ticks(std::max<u16>(m_sio1_divisor, 1) * 160, 1'843'200));
 }
+
 
 void ibmsimon_state::modem_response(std::string_view text)
 {
@@ -1893,16 +1975,7 @@ void ibmsimon_state::rf_handset_command(u8 command)
 	if (digit)
 	{
 		if (m_phone_call)
-		{
-			// AMPS carries post-connect digits as ordinary dual-tone audio on the
-			// analogue voice channel.  Generate 120 ms of in-band DTMF here rather
-			// than sending a private key event to the switch.  The switch therefore
-			// has to recover the digit from exactly the PCM heard by the far end.
-			m_dtmf_digit = digit;
-			m_dtmf_samples = 960; // 120 ms at 8 kHz
-			m_dtmf_low_phase = 0;
-			m_dtmf_high_phase = 0;
-		}
+			rf_start_dtmf(digit);
 		else if (!m_call_request_sent && !m_phone_ring && m_rf_dial_size < m_rf_dial_digits.size())
 			m_rf_dial_digits[m_rf_dial_size++] = u8(digit);
 		return;
@@ -1926,6 +1999,7 @@ void ibmsimon_state::rf_handset_command(u8 command)
 			message.push_back('\n');
 			cellular_link_text(message);
 			m_call_request_sent = true;
+			m_rf_call_state = 0x65;
 			rf_schedule_event(3, 2); // originating
 		}
 		return;
@@ -1934,6 +2008,7 @@ void ibmsimon_state::rf_handset_command(u8 command)
 	if (command == 0x17) // END
 	{
 		const bool active = m_phone_ring || m_phone_call || m_call_request_sent;
+		m_fax_voice_blocked = false;
 		m_phone_ring = false;
 		m_phone_call = false;
 		m_phone_muted = false;
@@ -1950,6 +2025,19 @@ void ibmsimon_state::rf_handset_command(u8 command)
 		if (active)
 			cellular_link_text("H\n");
 	}
+}
+
+void ibmsimon_state::rf_start_dtmf(char digit)
+{
+	// The network and the callee receive the same in-band tone.
+	m_dtmf_digit = digit;
+	m_dtmf_samples = 960; // 120 ms at 8 kHz
+	m_dtmf_low_phase = m_dtmf_high_phase = 0;
+}
+
+bool ibmsimon_state::rf_emergency_dial() const
+{
+	return m_rf_dial_size == 3 && std::equal(m_rf_dial_digits.begin(), m_rf_dial_digits.begin() + 3, "911");
 }
 
 void ibmsimon_state::cellular_report_network()
@@ -2053,6 +2141,12 @@ void ibmsimon_state::cellular_link_command()
 	}
 	else if (command == 'C')
 	{
+		// END can reach the switch while its Answer confirmation is already
+		// in flight. Only a live origination, accepted ring or pager bearer
+		// may enter Conversation.
+		if (!m_call_request_sent && !(m_phone_ring && m_answer_request_sent) && !m_phone_auto_answering)
+			return;
+
 		logerror("Simon switch C received ring=%d call=%d phase=%u ticks=%u\n",
 			m_phone_ring, m_phone_call, m_rf_event_phase, m_rf_event_ticks);
 		if (m_phone_auto_answering)
@@ -2078,6 +2172,11 @@ void ibmsimon_state::cellular_link_command()
 			return;
 		}
 		m_phone_ring = false;
+		m_fax_voice_blocked = false;
+		// The switch identifies a data bearer explicitly. An idle 88h may
+		// have primed modem setup while the previous call was being released.
+		m_modem_rf_bearer = m_cellular_link_line_size == 3 &&
+			m_cellular_link_line[1] == ' ' && m_cellular_link_line[2] == 'D';
 		// Latch the established state as soon as the switch confirms the call.
 		// The 6Bh byte is intentionally delayed to give the preceding Answer/
 		// originate command time to leave the UART, but that delay must not look
@@ -2106,12 +2205,13 @@ void ibmsimon_state::cellular_link_command()
 	}
 	else if (command == 'H')
 	{
-		if (!m_modem_line_offhook && m_fax_phase != FX_IDLE) fax_finish(true);
 		const bool was_ringing = m_phone_ring;
 		const bool was_call = m_phone_call || m_network_busy_audio;
+		const bool failed_origination = m_call_request_sent && !was_call && !was_ringing;
 		if (!m_modem_line_offhook && m_fax_phase != FX_IDLE)
 			fax_finish(true);
 		const bool was_pager = m_phone_auto_answering;
+		m_fax_voice_blocked = false;
 		m_phone_ring = false;
 		m_phone_call = false;
 		m_phone_auto_answering = false;
@@ -2123,6 +2223,9 @@ void ibmsimon_state::cellular_link_command()
 		m_answer_request_sent = false;
 		m_rf_answer_prefix = false;
 		m_call_request_sent = false;
+		m_rf_data_setup = false;
+		m_rf_dial_pending = false;
+		m_modem_rf_bearer = false;
 		m_rf_event_phase = 0;
 		m_rf_dial_size = 0;
 		// A numeric page is captured entirely inside the virtual RF deck.  PHONE.EXE
@@ -2137,7 +2240,10 @@ void ibmsimon_state::cellular_link_command()
 			if (was_call)
 				sio1_rx_byte(0x81); // handset/voice channel no longer in use
 			sio1_rx_byte(0x64); // idle
-			popmessage("Virtual 1G call ended\nRF state: Idle (64)");
+			if (failed_origination)
+				popmessage("Virtual 1G call could not connect");
+			else if (was_call || was_ringing)
+				popmessage("Virtual 1G call ended\nRF state: Idle (64)");
 		}
 	}
 	else if (command == 'B')
@@ -2189,11 +2295,12 @@ void ibmsimon_state::cellular_link_command()
 				// not the RF incoming-call latch.  The original UI owns the ringer
 				// sound and the Answer control; do not synthesize a cellular call.
 				modem_ring_w(m_cellular_link_line[6] == '1'
-					&& m_external_connector->read() == EXTERNAL_RJ11 && !m_modem_line_offhook);
+					&& external_connector_type() == EXTERNAL_RJ11 && !m_modem_line_offhook);
 			}
 			else if (m_cellular_link_line_size >= 5 && m_cellular_link_line[4] == 'H')
 			{
 				if (m_modem_line_offhook && m_fax_phase != FX_IDLE) fax_finish(true);
+				m_fax_voice_blocked = false;
 				modem_ring_w(false);
 				m_voice_rx_head = m_voice_rx_tail = m_voice_rx_count = 0;
 				m_voice_rx_started = false;
@@ -2419,7 +2526,7 @@ void ibmsimon_state::voice_receive_packet(unsigned first, bool pager)
 	{
 		while (pos < m_cellular_link_line_size && m_cellular_link_line[pos] == ' ')
 			++pos;
-		if (pos + 1 >= m_cellular_link_line_size || (!pager && m_voice_rx_count >= m_voice_rx.size()))
+		if (pos + 1 >= m_cellular_link_line_size)
 			break;
 		const int high = hex_nibble(m_cellular_link_line[pos++]);
 		const int low = hex_nibble(m_cellular_link_line[pos++]);
@@ -2429,6 +2536,15 @@ void ibmsimon_state::voice_receive_packet(unsigned first, bool pager)
 		// Numeric pages terminate inside the deck, without earpiece playback.
 		if (!pager)
 		{
+			// When host scheduling or TCP delivers a burst, skip old audio
+			// instead of retaining half a second of speech ahead of it.
+			constexpr unsigned maximum_samples = 480; // 60 ms of 8 kHz audio
+			if (m_voice_rx_count >= maximum_samples)
+			{
+				constexpr unsigned discard_samples = 80;
+				m_voice_rx_head = (m_voice_rx_head + discard_samples) % m_voice_rx.size();
+				m_voice_rx_count -= discard_samples;
+			}
 			m_voice_rx[m_voice_rx_tail] = sample;
 			m_voice_rx_tail = (m_voice_rx_tail + 1) % m_voice_rx.size();
 			++m_voice_rx_count;
@@ -2583,7 +2699,7 @@ void ibmsimon_state::modem_ring_w(bool state)
 
 void ibmsimon_state::modem_update_jack()
 {
-	const bool connected = m_external_connector->read() == EXTERNAL_RJ11 && m_cellular_link->exists();
+	const bool connected = external_connector_type() == EXTERNAL_RJ11 && m_cellular_link->exists();
 	if (connected == m_modem_jack_connected)
 		return;
 	if (!connected)
@@ -2687,7 +2803,7 @@ void ibmsimon_state::modem_execute_command()
 		m_modem_dtmf_stable = 0;
 		m_modem_dtmf_active = 0;
 	}
-	if (command == "AT#VLN=41" && m_external_connector->read() == EXTERNAL_RJ11)
+	if (command == "AT#VLN=41" && external_connector_type() == EXTERNAL_RJ11)
 	{
 		if (m_phone_call || m_phone_ring || m_call_request_sent || m_modem_carrier || m_modem_dialing)
 		{
@@ -2699,6 +2815,7 @@ void ibmsimon_state::modem_execute_command()
 			modem_update_jack();
 			modem_ring_w(false);
 			m_modem_line_offhook = true;
+			m_fax_voice_blocked = false;
 			m_voice_rx_head = m_voice_rx_tail = m_voice_rx_count = 0;
 			m_voice_rx_started = false;
 			cellular_link_text("M L 1\n");
@@ -2836,6 +2953,7 @@ void ibmsimon_state::modem_execute_command()
 			modem_result(4, "ERROR");
 			return;
 		}
+		m_fax_voice_blocked = true;
 		m_fax_phase = transmit ? FX_TX_WAIT : FX_RX_WAIT;
 		m_fax_hdlc = mode == 'H';
 		m_fax_ticks = 3000;
@@ -2999,6 +3117,13 @@ void ibmsimon_state::fax_finish(bool carrier_lost)
 
 void ibmsimon_state::fax_link_event(std::string_view event)
 {
+	if (event == "MODE")
+	{
+		m_fax_voice_blocked = true;
+		m_voice_rx_head = m_voice_rx_tail = m_voice_rx_count = 0;
+		m_voice_rx_started = false;
+		return;
+	}
 	if (m_fax_phase == FX_IDLE)
 		return;
 	if (event == "FAIL")
@@ -3144,12 +3269,15 @@ void ibmsimon_state::modem_receive_byte(u8 data)
 
 void ibmsimon_state::rf_power_off()
 {
+	m_rf_supply_low_since = attotime::never;
 	if (!m_modem_line_offhook && m_fax_phase != FX_IDLE)
 		fax_finish(true);
 	if (m_rf_ready_announced)
 		cellular_link_text("F 0\n");
 	m_rf_ready_announced = false;
 	m_phone_power = false;
+	if (!m_modem_line_offhook)
+		m_fax_voice_blocked = false;
 	m_cellular_registration = m_cellular_link->exists() ? 0xfe : 0xff;
 	m_cellular_signal = m_cellular_link->exists() ? 0 : 6;
 	m_cellular_operator.fill(0);
@@ -3181,6 +3309,16 @@ void ibmsimon_state::rf_power_off()
 	m_answer_request_sent = false;
 	m_rf_event_phase = 0;
 	m_rf_event_ticks = 0;
+}
+
+void ibmsimon_state::rf_update_supply()
+{
+	// BIOS resume clocks VP7 low and high repeatedly for under a millisecond
+	// per pulse. Only a sustained low removes power from the RF deck.
+	if (!m_phone_power || BIT(m_vg230_regs[0xc6 + (m_vg230_regs[0xc0] & 3)], 7))
+		m_rf_supply_low_since = attotime::never;
+	else if (m_rf_supply_low_since.is_never() || m_rf_supply_low_since > machine().time())
+		m_rf_supply_low_since = machine().time();
 }
 
 void ibmsimon_state::rf_receive_byte(u8 data)
@@ -3339,6 +3477,7 @@ void ibmsimon_state::rf_receive_byte(u8 data)
 		const bool was_call = m_phone_call || m_network_busy_audio;
 		if (!m_modem_line_offhook && m_fax_phase != FX_IDLE)
 			fax_finish(true);
+		m_fax_voice_blocked = false;
 		m_phone_ring = false;
 		m_phone_call = false;
 		m_phone_muted = false;
@@ -3378,7 +3517,9 @@ void ibmsimon_state::rf_receive_byte(u8 data)
 		m_rf_dial_frame = false;
 		m_rf_dial_pending = false;
 		m_rf_dial_size = 0;
-		sio1_rx_byte(0x88);
+		// 88h on the receive side is the roaming indication. The RF deck
+		// acknowledges the on-hook command with 21h in both call states.
+		sio1_rx_byte(0x21);
 		return;
 	}
 
@@ -3433,6 +3574,8 @@ void ibmsimon_state::rf_receive_byte(u8 data)
 		if (data == 0x89 || data == 0x1b)
 		{
 			m_rf_dial_frame = false;
+			if (rf_emergency_dial())
+				m_rf_data_setup = false;
 			m_rf_dial_pending = data == 0x89 && !m_rf_data_setup && m_rf_dial_size;
 			if (data == 0x89 && m_rf_data_setup && m_rf_dial_size && m_phone_power)
 			{
@@ -3449,6 +3592,14 @@ void ibmsimon_state::rf_receive_byte(u8 data)
 			return;
 		}
 		m_rf_dial_frame = false;
+	}
+
+	// The native In Call keypad sends raw digits without an address byte.
+	if (!m_rf_tx_address && m_phone_call &&
+		((data >= '0' && data <= '9') || data == '*' || data == '#'))
+	{
+		rf_start_dtmf(char(data));
+		return;
 	}
 
 	// RF-deck configuration queries used during startup and after releasing a
@@ -3720,7 +3871,7 @@ void ibmsimon_state::uart1_w(offs_t offset, u8 data)
 	{
 		m_sio1_tx_empty = false;
 		m_sio1_thre_irq = false;
-		rf_receive_byte(data);
+			rf_receive_byte(data);
 		m_sio1_tx_timer->adjust(attotime::from_ticks(std::max<u16>(m_sio1_divisor, 1) * 160, 1'843'200));
 		sio1_update_irq();
 	}
@@ -3816,17 +3967,19 @@ void ibmsimon_state::touch_data_w(u8 data)
 		logerror("Simon audio route write %02X while ringing\n", data);
 }
 
+u8 ibmsimon_state::side_buttons_r() const
+{
+	u8 buttons = m_external_buttons->read();
+	return (BIT(buttons, 1) ? 0 : 0x20) | (BIT(buttons, 2) ? 0 : 0x10);
+}
+
 u8 ibmsimon_state::external_buttons_r()
 {
 	// Production diagnostics read the side keys from 0171h, then shift bits
 	// 5:4 down and invert them.  The service manual calls this the I/O 172
 	// latch, but the shipped diagnostic executable uses the odd byte address.
 	// Both switches are normally high and pull their input low when pressed.
-	u8 result = 0xff;
-	if (BIT(m_external_buttons->read(), 1))
-		result &= ~u8(0x20); // Up
-	if (BIT(m_external_buttons->read(), 2))
-		result &= ~u8(0x10); // Down
+	u8 result = 0xcf | side_buttons_r();
 	if (!BIT(external_accessory_id(), 2))
 		result &= ~u8(0x08); // accessory ID2: sampled by BIOS A000/A008
 	return result;
@@ -3837,12 +3990,7 @@ u8 ibmsimon_state::touch_control_r()
 	// The two volume buttons are wired directly to bits 5 and 4 of the Simon
 	// board latch.  Both inputs are active low; the remaining bits retain the
 	// output latch values written by the firmware.
-	u8 result = m_touch_control | 0x30;
-	if (BIT(m_external_buttons->read(), 1))
-		result &= ~u8(0x20); // Volume Up
-	if (BIT(m_external_buttons->read(), 2))
-		result &= ~u8(0x10); // Volume Down
-	return result;
+	return (m_touch_control & 0xcf) | side_buttons_r();
 }
 
 void ibmsimon_state::touch_control_w(u8 data)
@@ -3883,10 +4031,7 @@ const u8 source = m_battery->read();
 TIMER_CALLBACK_MEMBER(ibmsimon_state::battery_sample)
 {
 	// Host queries run at the PMU sampling rate, independent of firmware port reads.
-#if defined(__ANDROID__)
-	if (m_battery->read() == 2)
-		m_host_battery_low = simon_android_battery_low();
-#elif defined(_WIN32)
+#if defined(_WIN32)
 	if (m_battery->read() == 2)
 		m_host_battery_low = osd_windows_battery_low();
 #endif
@@ -3903,6 +4048,7 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::battery_sample)
 		m_battery_nmi_delay = 60;
 	}
 }
+
 
 void ibmsimon_state::pmu_nmi(u8 cause)
 {
@@ -3933,6 +4079,7 @@ void ibmsimon_state::pmu_resume(u8 source)
 	// RTC and RF have independent power.  BIOS consumes the wake source and
 	// restores its own PIT clock from RTC before returning to the application.
 	m_vg230_regs[0xc0] = 0x80 | ((source & 3) << 5);
+	rf_update_supply();
 	m_vg230_regs[0xc1] |= 0x01;
 	m_vg230_regs[0xda] &= ~u8(0x02);
 	m_main_power = true;
@@ -3972,6 +4119,7 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::touch_tick)
 	const u16 y = m_landscape
 		? std::min<u16>(m_pen_landscape_y->read(), 199)
 		: std::min<u16>(m_pen_y->read(), 199);
+	const bool down = BIT(m_pen_button->read(), 0);
 
 	// Keep the visible Simon stylus cursor and the digitizer packet on exactly
 	// the same transformed coordinates.  This also avoids static crosshair-axis
@@ -3989,8 +4137,6 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::touch_tick)
 
 	if (m_touch_packet_pos >= m_touch_packet_size)
 	{
-		const bool down = BIT(m_pen_button->read(), 0);
-
 		if (down)
 		{
 			// Simon uses a five-byte absolute packet.  The two 10-bit values
@@ -4024,7 +4170,7 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::touch_tick)
 
 TIMER_CALLBACK_MEMBER(ibmsimon_state::voice_tick)
 {
-	if (m_modem_line_offhook && m_external_connector->read() != EXTERNAL_RJ11)
+	if (m_modem_line_offhook && external_connector_type() != EXTERNAL_RJ11)
 		modem_line_disconnect();
 	if (m_modem_tone_pending && !m_dtmf_samples)
 	{
@@ -4049,12 +4195,10 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::voice_tick)
 		m_voice_dac->data_w(u8(std::clamp(128 + int(52.0 * std::sin(phase)), 0, 255)));
 		--m_pager_beep_samples;
 	}
-	else if (m_phone_call || m_network_busy_audio || m_call_request_sent || m_modem_line_offhook)
+	else if (!m_fax_voice_blocked && (m_phone_call || m_network_busy_audio || m_call_request_sent || m_modem_line_offhook))
 	{
-		// Buffer three 20 ms network intervals before starting the earpiece.
-		// TCP arrivals and the emulation scheduler have different clocks; playing
-		// the very first sample immediately inserts silence between every burst.
-		if (!m_voice_rx_started && m_voice_rx_count >= 480)
+		// Allow one network poll of jitter and accept 20 ms packets from older peers.
+		if (!m_voice_rx_started && m_voice_rx_count >= 240)
 			m_voice_rx_started = true;
 		if (m_voice_rx_started && m_voice_rx_count)
 		{
@@ -4075,12 +4219,12 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::voice_tick)
 		m_voice_dac->data_w(0x80);
 	}
 
-#ifdef __ANDROID__
-	const bool talk = (m_phone_call && !m_modem_rf_bearer) || (m_modem_line_offhook && m_modem_voice);
-	const s16 microphone = simon_android_microphone_sample(talk && !m_phone_muted
-			&& !m_phone_auto_answering && !m_voice_input->exists() && m_fax_phase == FX_IDLE);
-#endif
-	if (!m_phone_call && !m_modem_line_offhook)
+	const bool fax_or_data = m_fax_voice_blocked || m_fax_phase != FX_IDLE
+		|| m_modem_rf_bearer || m_modem_carrier || m_modem_dialing;
+	const bool voice_path = !fax_or_data && !m_phone_auto_answering
+		&& (m_phone_call || (m_modem_line_offhook && m_modem_voice));
+	const bool talk = voice_path && !m_phone_muted;
+	if (!voice_path)
 	{
 		m_voice_tx_count = 0;
 		m_dtmf_digit = 0;
@@ -4089,14 +4233,10 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::voice_tick)
 	}
 
 	double sample = 0.0;
-	if (!m_phone_muted)
+	if (talk)
 	{
 		if (m_voice_input->exists())
 			sample = std::clamp(m_voice_input->input(), -1.0, 1.0);
-#ifdef __ANDROID__
-		else
-			sample = microphone / 32768.0;
-#endif
 	}
 
 	if (m_dtmf_samples && m_dtmf_digit)
@@ -4134,16 +4274,19 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::voice_tick)
 			m_dtmf_digit = 0;
 	}
 
-	m_voice_tx[m_voice_tx_count++] = u8(std::clamp<int>(int(sample * 127.0) + 128, 0, 255));
-	if (m_voice_tx_count == m_voice_tx.size())
+	// The legacy save-state buffer also holds this shorter, 10 ms frame.
+	constexpr unsigned packet_samples = 80;
+	m_voice_tx[m_voice_tx_count++] = u8(std::clamp<int>(std::lround(sample * 127.0) + 128, 0, 255));
+	if (m_voice_tx_count >= packet_samples)
 	{
 		static constexpr char hex[] = "0123456789ABCDEF";
 		std::array<char, 6 + 160 * 2 + 1> frame;
 		const std::string_view prefix = m_modem_line_offhook ? "M V Y " : "Y ";
 		std::copy(prefix.begin(), prefix.end(), frame.begin());
 		unsigned pos = prefix.size();
-		for (u8 value : m_voice_tx)
+		for (unsigned i = 0; i < m_voice_tx_count; ++i)
 		{
+			const u8 value = m_voice_tx[i];
 			frame[pos++] = hex[value >> 4];
 			frame[pos++] = hex[value & 0x0f];
 		}
@@ -4155,6 +4298,8 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::voice_tick)
 
 TIMER_CALLBACK_MEMBER(ibmsimon_state::cellular_link_tick)
 {
+	if (!m_rf_supply_low_since.is_never() && machine().time() - m_rf_supply_low_since >= attotime::from_msec(5))
+		rf_power_off();
 	if (m_fax_phase != FX_IDLE && !m_fax_rx_paused && m_fax_ticks && !--m_fax_ticks)
 	{
 		const bool failed = m_fax_phase != FX_SILENCE;
@@ -4210,13 +4355,16 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::cellular_tick)
 			break;
 		case 2:
 			sio1_rx_byte(0x6a); // wait for answer / ring
-			// A7 was latched before this state.  Give PHONE.EXE time to ring and
-			// offer Answer/End; an enabled deck then performs unattended answer.
-			rf_schedule_event(12, 120); // six seconds at the 20 Hz control rate
+			// A7 was latched before this state. The native voice auto-answer
+			// setting waits ten seconds at the 20 Hz control rate.
+			rf_schedule_event(12, 200);
 			break;
 		case 3:
 			sio1_rx_byte(0x65); // originating
-			m_rf_event_phase = 0;
+			if (rf_emergency_dial())
+				rf_schedule_event(13, m_cellular_link->exists() ? 60 : 1);
+			else
+				m_rf_event_phase = 0;
 			break;
 		case 4:
 			m_phone_call = true;
@@ -4282,20 +4430,28 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::cellular_tick)
 			// A8 must not be sent between rings: BIOS reports A8 as a released,
 			// unanswered call and PHONE.EXE consequently opens the missed-call box.
 			++m_phone_ring_pulses;
-			if (m_phone_ring && m_phone_accept_pages && m_phone_auto_answer && !m_answer_request_sent)
+			// Accept Pages also checks Answer Automatically in PHONE.EXE.
+			// With that pair selected, only an explicit R ... P request is a
+			// pager bearer. Ordinary callers still need the handset's Answer.
+			if (m_phone_ring && m_phone_auto_answer && !m_phone_accept_pages && !m_answer_request_sent)
 			{
-				m_phone_auto_answering = true;
 				m_answer_request_sent = true;
-				m_rf_event_phase = 0;
 				cellular_link_text("A\n");
 			}
-			else
-			{
-				m_rf_event_phase = 0;
-			}
+			m_rf_event_phase = 0;
 			break;
 		case 13:
-			m_rf_event_phase = 0; // retained for save-state compatibility
+			// A missing switch reply must not leave PHONE.EXE auditing an
+			// origination forever. Report the same release as a network failure.
+			m_rf_event_phase = 0;
+			if (m_call_request_sent && !m_phone_call && !m_network_busy_audio)
+			{
+				m_call_request_sent = false;
+				m_rf_dial_size = 0;
+				m_rf_call_state = 0x64;
+				sio1_rx_byte(0x64);
+				cellular_link_text("H\n");
+			}
 			break;
 		}
 	}
@@ -4358,6 +4514,22 @@ void ibmsimon_state::io_map(address_map &map)
 	map(0x03d0, 0x03df).rw(FUNC(ibmsimon_state::cga_r), FUNC(ibmsimon_state::cga_w));
 }
 
+rgb_t ibmsimon_state::lcd_glass_color() const
+{
+	if (!m_main_power || !m_lcd_backlight)
+		return rgb_t(0xaf, 0xb0, 0x9e);
+
+	// The inverter brightness control uses 32 steps. The production BIOS
+	// keeps the level at EF00:009E and changes it with INT 15/A00A.
+	const u16 setting = m_maincpu->space(AS_PROGRAM).read_word(0xef09e);
+	const int level = setting >= 2 && setting <= 29 ? setting : 16;
+	auto channel = [level](int min, int nominal, int max) {
+		return level <= 16 ? min + (nominal - min) * (level - 2) / 14
+			: nominal + (max - nominal) * (level - 16) / 13;
+	};
+	return rgb_t(channel(0xc4, 0xe9, 0xf6), channel(0xcc, 0xf2, 0xfc), channel(0xcb, 0xf6, 0xff));
+}
+
 u32 ibmsimon_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, const rectangle &cliprect)
 {
 	// The green system LED is bit 7 of the external board-data latch at 0170h,
@@ -4366,13 +4538,13 @@ u32 ibmsimon_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, c
 	m_phone_led = m_phone_power;
 	m_backlight_led = m_main_power && m_lcd_backlight;
 	auto &pointer = machine().crosshair().get_crosshair(0);
-	pointer.set_mode(m_main_power ? CROSSHAIR_VISIBILITY_ON : CROSSHAIR_VISIBILITY_OFF);
-	pointer.set_visible(m_main_power);
-	const rgb_t unlit_glass(0xaf, 0xb0, 0x9e);
+	pointer.set_mode(show_pen_cursor && m_main_power ? CROSSHAIR_VISIBILITY_ON : CROSSHAIR_VISIBILITY_OFF);
+	pointer.set_visible(show_pen_cursor && m_main_power);
+	const rgb_t clear = lcd_glass_color();
 	if (!m_main_power)
 	{
 		// Unlike a backlight timeout, SUSPEND removes LCD bias and blanks it.
-		bitmap.fill(unlit_glass, cliprect);
+		bitmap.fill(clear, cliprect);
 		return 0;
 	}
 
@@ -4380,21 +4552,29 @@ u32 ibmsimon_state::screen_update(screen_device &screen, bitmap_rgb32 &bitmap, c
 	// backlight.  PWRON VP0 enables the panel supply while CFh's activity timer
 	// controls the visible backlight state emulated above.
 	const bool backlight = m_lcd_backlight;
-	const rgb_t clear = backlight ? rgb_t(0xe9, 0xf2, 0xf6) : unlit_glass;
 	const rgb_t midpoint = backlight ? rgb_t(0x18, 0x1b, 0x18) : rgb_t(0x43, 0x48, 0x3c);
-	// A multiplexed LCD applies voltage to unselected pixels too. As bias
-	// rises they darken after the selected pixels already look black. This
-	// approximates the glass response; the BIOS stops at counter value 59.
-	const int above_midpoint = std::clamp(int(m_lcd_contrast) - 32, 0, 27);
-	auto paper_channel = [above_midpoint](int light, int dark) {
-		return light - (light - dark / 2) * above_midpoint * above_midpoint / (27 * 27);
+	// The firmware commits a level after the GPIO pulse train finishes. Both
+	// controls use that level. Use the hardware bias before the BIOS writes it.
+	const u16 setting = m_maincpu->space(AS_PROGRAM).read_word(bios_lcd_contrast);
+	const int contrast = setting >= lcd_min_contrast && setting <= lcd_max_contrast ? setting : m_lcd_contrast;
+	constexpr int nominal = 34;
+	constexpr int lower_span = nominal - lcd_min_contrast;
+	constexpr int upper_span = lcd_max_contrast - nominal;
+	const int ink_strength = std::clamp(contrast - lcd_min_contrast, 0, lower_span);
+	const int above_nominal = std::clamp(contrast - nominal, 0, upper_span);
+	// A linear component keeps small firmware adjustments visible near the
+	// bias extremes and avoids a flat paper response just above nominal.
+	auto paper_channel = [above_nominal](int light, int dark) {
+		return light - (light - dark / 2) * above_nominal * (upper_span + above_nominal)
+			/ (2 * upper_span * upper_span);
 	};
 	const rgb_t paper(paper_channel(clear.r(), midpoint.r()), paper_channel(clear.g(), midpoint.g()),
 		paper_channel(clear.b(), midpoint.b()));
-	auto ink_channel = [this](int paper, int ink) {
-		if (m_lcd_contrast < 32)
-			return ink + (paper - ink) * (32 - m_lcd_contrast) / 32;
-		return ink * (64 - m_lcd_contrast) / 32;
+	auto ink_channel = [ink_strength, above_nominal](int paper, int ink) {
+		if (ink_strength < lower_span)
+			return paper - (paper - ink) * ink_strength * (lower_span + ink_strength)
+				/ (2 * lower_span * lower_span);
+		return ink * (upper_span - above_nominal) / (upper_span + 5 * above_nominal);
 	};
 	const rgb_t ink(ink_channel(paper.r(), midpoint.r()), ink_channel(paper.g(), midpoint.g()), ink_channel(paper.b(), midpoint.b()));
 	// VG230 CRTC index C2h bit 0 reverses the LCD polarity.  Simon sets it
@@ -4491,7 +4671,7 @@ static INPUT_PORTS_START(ibmsimon)
 	PORT_CONFSETTING(0x05, "Alternate Roam")
 
 	PORT_START("MAIN_BATTERY")
-#if defined(__ANDROID__) || defined(_WIN32)
+#if defined(_WIN32)
 	PORT_CONFNAME(0x03, 2, "Main Battery")
 	PORT_CONFSETTING(2, "Follow Host Battery")
 #else
@@ -4554,7 +4734,8 @@ void ibmsimon_state::ibmsimon(machine_config &config)
 	// physical transducer.  Without it, the ideal one-bit square wave sounds
 	// unnaturally harsh and its high harmonics resemble a sped-up chirp.
 	filter_rc_device &speaker_filter(FILTER_RC(config, "speaker_filter"));
-	speaker_filter.set_lowpass(RES_K(10), CAP_N(10)).add_route(ALL_OUTPUTS, "mb:mono", 1.0);
+	speaker_filter.set_lowpass(RES_K(10), CAP_N(10)).add_route(ALL_OUTPUTS, "buzzer", 1.0);
+	SIMON_BUZZER(config, "buzzer").add_route(ALL_OUTPUTS, "mb:mono", 1.0);
 	subdevice<speaker_sound_device>("mb:speaker")->reset_routes().add_route(ALL_OUTPUTS, ":speaker_filter", 1.0);
 
 	// The AMPS voice path is analogue and never enters Simon's V30 address

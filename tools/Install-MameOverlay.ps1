@@ -12,8 +12,6 @@ $OverlayRoot = (Resolve-Path -LiteralPath $OverlayRoot).Path
 # Each path is relative to the upstream MAME tree. Keeping an explicit list
 # also lets a missing release source fail before any destination is changed.
 $files = @(
-    'scripts/src/main.lua'
-    'scripts/src/osd/sdl3.lua'
     'src/devices/bus/pccard/sram.cpp'
     'src/devices/bus/pccard/sram.h'
     'src/devices/machine/genpc.cpp'
@@ -24,11 +22,14 @@ $files = @(
     'src/frontend/mame/ui/ui.cpp'
     'src/frontend/mame/ui/ui.h'
     'src/mame/ibm/simon.cpp'
+    'src/mame/ibm/simon_android_case.h'
     'src/mame/ibm/simon_kbd.cpp'
     'src/mame/ibm/simon_kbd.h'
     'src/mame/layout/ibmsimon.lay'
+    'src/osd/modules/file/posixfile.cpp'
     'src/osd/modules/lib/osdlib_win32.cpp'
-    'src/osd/sdl3/android_main.cpp'
+    'src/osd/modules/render/drawsdl3accel.cpp'
+    'src/osd/sdl3/sdlmain.cpp'
     'src/osd/windows/window.cpp'
     'src/osd/windows/window.h'
 )

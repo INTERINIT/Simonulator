@@ -228,13 +228,28 @@ std::pair<std::error_condition, std::string> pccard_mitsubishi_sram_device::call
 	return std::make_pair(std::error_condition(), std::string());
 }
 
+bool pccard_mitsubishi_sram_device::flush_image()
+{
+	return m_cd || is_readonly() || (!fseek(0, SEEK_SET) &&
+		fwrite(&m_sram[0], m_sram.bytes()) == m_sram.bytes() && !image_core_file().flush());
+}
+
+bool pccard_mitsubishi_sram_device::restore_mounted_image()
+{
+	// A removable card can be edited or unplugged while the handset is off.
+	// Its backing image takes precedence over the old state file's SRAM copy.
+	if (exists() && !fseek(0, SEEK_SET) && !call_load().first)
+		return true;
+	set_cd(true);
+	if (!exists())
+		return true;
+	unload(); // CD is high, so the failed read cannot overwrite the card.
+	return false;
+}
+
 void pccard_mitsubishi_sram_device::call_unload()
 {
-	if (!m_cd && !is_readonly())
-	{
-		fseek(0, SEEK_SET);
-		fwrite(&m_sram[0], m_sram.bytes());
-	}
+	flush_image();
 
 	std::fill_n(&m_sram[0], m_sram.length(), 0);
 

@@ -71,6 +71,10 @@ protected:
 
 class pccard_mitsubishi_sram_device : public pccard_sram_device
 {
+public:
+	bool flush_image();
+	bool restore_mounted_image();
+
 protected:
 	pccard_mitsubishi_sram_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock);
 

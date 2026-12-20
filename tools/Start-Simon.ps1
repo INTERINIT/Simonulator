@@ -21,6 +21,6 @@ if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing emulator
 if (-not (Test-Path -LiteralPath (Join-Path $romSet 'simonbios.bin') -PathType Leaf)) { throw "Missing simonbios.bin in $romSet" }
 if (-not (Test-Path -LiteralPath (Join-Path $romSet 'simonflash.bin') -PathType Leaf)) { throw "Missing simonflash.bin in $romSet" }
 
-$arguments = @('ibmsimon', '-rompath', $FirmwareRoot, '-window', '-nomaximize', '-skip_gameinfo', '-lightgun', '-lightgun_device', 'mouse')
+$arguments = @('ibmsimon', '-rompath', $FirmwareRoot, '-window', '-nomaximize', '-skip_gameinfo', '-noui_active', '-view', 'Simon Front', '-lightgun', '-lightgun_device', 'mouse')
 if ($CellularEndpoint) { $arguments += @('-bitb', $CellularEndpoint) }
 & $exe @arguments
