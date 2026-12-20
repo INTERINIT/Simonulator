@@ -11,6 +11,11 @@
 #include "emu.h"
 #include "ui/ui.h"
 
+#ifdef __ANDROID__
+extern "C" int simon_android_ui_action(bool menu_open);
+extern "C" void simon_android_toast(const char *message);
+#endif
+
 #include "infoxml.h"
 #include "iptseqpoll.h"
 #include "luaengine.h"
@@ -941,6 +946,22 @@ void mame_ui_manager::set_startup_text(const char *text, bool force)
 
 bool mame_ui_manager::update_and_render(render_target &target)
 {
+#ifdef __ANDROID__
+	switch (simon_android_ui_action(is_menu_active()))
+	{
+	case 1: show_menu(target); break;
+	case 2: // Return to setup.
+	case 3: // Close the Android app.
+		machine().resume(); // Let the guest BIOS complete its suspend sequence.
+		break;
+	case 4: // Return to setup without saving the Simon session.
+		machine().schedule_exit();
+		break;
+	case 5: // Simon's recessed reset switch.
+		machine().schedule_soft_reset();
+		break;
+	}
+#endif
 	// always start clean
 	for (auto &target : machine().render().targets())
 	{
@@ -2698,6 +2719,16 @@ void mame_ui_manager::draw_textured_box(render_container &container, float x0, f
 
 void mame_ui_manager::popup_time_string(int seconds, std::string message)
 {
+#ifdef __ANDROID__
+	if (std::string_view(machine().system().name) == "ibmsimon")
+	{
+		// Simonulator supplies its own snapshot and phone notifications.
+		if (message.starts_with("Error: ") && message.find("android-sleep.sta") != std::string::npos)
+			simon_android_toast("无法恢复休眠存档");
+		machine().logerror("%s\n", message.c_str());
+		return;
+	}
+#endif
 	// extract the text
 	messagebox_poptext = message;
 

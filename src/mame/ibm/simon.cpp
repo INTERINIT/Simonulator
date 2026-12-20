@@ -45,7 +45,16 @@
 #include <cstdio>
 #include <span>
 
-#if defined(_WIN32)
+#if defined(__ANDROID__)
+#include "simon_android_case.h"
+#include "simon_android_session.h"
+extern "C" bool simon_android_take_sleep_request();
+extern "C" int simon_android_boot_id();
+extern "C" bool simon_android_battery_low();
+extern "C" int16_t simon_android_microphone_sample(bool active);
+extern "C" void simon_android_close_microphone();
+extern "C" void simon_android_toast(const char *message);
+#elif defined(_WIN32)
 extern bool osd_windows_battery_low();
 #endif
 
@@ -117,7 +126,11 @@ constexpr u8 lcd_min_contrast = 4;
 constexpr u8 lcd_max_contrast = 59;
 constexpr u8 lcd_default_contrast = 0x20;
 
+#ifdef __ANDROID__
+constexpr bool show_pen_cursor = false; // the finger is the pointer
+#else
 constexpr bool show_pen_cursor = true;
+#endif
 
 int hex_nibble(u8 character)
 {
@@ -179,6 +192,14 @@ public:
 protected:
 	virtual void machine_start() override;
 	virtual void machine_reset() override;
+#ifdef __ANDROID__
+	virtual void device_stop() override
+	{
+		simon_android_close_microphone();
+		simon_case::stop();
+		driver_device::device_stop();
+	}
+#endif
 
 private:
 	required_device<v30_device> m_maincpu;
@@ -218,6 +239,19 @@ private:
 	std::array<u8, 0x8000> m_video_ram{};
 	std::array<u8, 0x100> m_vg230_regs{};
 	emu_timer *m_rtc_timer = nullptr;
+#ifdef __ANDROID__
+	enum class sleep_phase { idle, waiting_for_bios, writing };
+	sleep_phase m_android_sleep = sleep_phase::idle;
+	bool m_android_restoring = false;
+	int m_android_snapshot = 0;
+	bool m_android_snapshot_loaded = false;
+	void android_snapshot_tick();
+	attotime m_android_deadline;
+	simon_session::timestamp m_android_suspend_time{};
+	void android_sleep_tick();
+	void android_restore();
+	std::string android_state_file(const char *slot);
+#endif
 	s64 m_rtc_subsecond_remaining = ATTOSECONDS_PER_SECOND;
 	std::array<u8, 0x40> m_map_low{};
 	std::array<u8, 0x40> m_map_high{};
@@ -454,6 +488,13 @@ private:
 	void sio1_update_irq();
 	void sio1_rx_byte(u8 data);
 	void sio1_queue_rx_byte(u8 data);
+#ifdef __ANDROID__
+	bool pc_link_route() const { return BIT(m_touch_control, 2); }
+	void pc_link_clear_rx();
+	void pc_link_poll();
+	bool m_pc_link_peer = false;
+	u8 m_pc_link_msr_delta = 0;
+#endif
 	void rf_status_response(u8 query, u16 value);
 	void rf_receive_byte(u8 data);
 	void rf_power_off();
@@ -675,6 +716,10 @@ void ibmsimon_state::machine_start()
 	m_rtc_timer->adjust(attotime::from_seconds(1), 0, attotime::from_seconds(1));
 	machine().save().register_postload(save_prepost_delegate(FUNC(ibmsimon_state::rtc_update_irq), this));
 	machine().save().register_postload(save_prepost_delegate(FUNC(ibmsimon_state::rf_update_supply), this));
+#ifdef __ANDROID__
+	m_android_restoring = std::string_view(machine().options().state()) == simon_session::slot;
+	machine().save().register_postload(save_prepost_delegate(FUNC(ibmsimon_state::android_restore), this));
+#endif
 	machine().save().register_postload(save_prepost_delegate(FUNC(ibmsimon_state::keyboard_postload), this));
 	m_touch_timer = timer_alloc(FUNC(ibmsimon_state::touch_tick), this);
 	m_touch_timer->adjust(attotime::from_hz(1000), 0, attotime::from_hz(1000));
@@ -699,6 +744,10 @@ void ibmsimon_state::machine_start()
 
 void ibmsimon_state::machine_reset()
 {
+#ifdef __ANDROID__
+	m_pc_link_peer = false;
+	m_pc_link_msr_delta = 0;
+#endif
 	if (m_rf_ready_announced)
 		cellular_link_text("F 0\n");
 	modem_line_disconnect();
@@ -879,7 +928,11 @@ void ibmsimon_state::machine_reset()
 	// Do not inherit a landscape view remembered by MAME from a previous run.
 	// A cold/reset Simon always starts in its normal portrait orientation.
 	if (render_target *const target = machine().render().first_target())
+#ifdef __ANDROID__
+		target->set_view(target->configured_view("Simon Android", 0, 1));
+#else
 		target->set_view(0);
+#endif
 	m_last_cellular_system = 0xff;
 	m_cellular_registration = 0xff;
 	m_cellular_signal = 6;
@@ -1765,6 +1818,10 @@ void ibmsimon_state::keyboard_postload()
 
 u8 ibmsimon_state::external_connector_type() const
 {
+#ifdef __ANDROID__
+	if (simon_case::dock.attached())
+		return simon_case::dock_connector;
+#endif
 	return m_external_connector->read();
 }
 
@@ -1778,6 +1835,10 @@ u8 ibmsimon_state::external_accessory_id() const
 	// names yields 6, which this ROM uses to boot a service card (BFBB/F8FF9).
 	// Do not guess another resistor pattern or patch the ROM to suppress that.
 	const u8 connector = external_connector_type();
+#ifdef __ANDROID__
+	if (connector == simon_case::dock_connector)
+		return 2; // Link PC identity, ID2:ID1:ID0 = 010 (US5619684 and Filer).
+#endif
 	return connector == EXTERNAL_RJ11 ? 0 : 7;
 }
 
@@ -1859,7 +1920,11 @@ void ibmsimon_state::sio1_update_irq()
 {
 	const bool irq = (m_sio1_rx_ready && BIT(m_sio1_regs[1], 0))
 		|| (m_sio1_thre_irq && BIT(m_sio1_regs[1], 1));
+#ifdef __ANDROID__
+	m_mb->m_pic8259->ir4_w(irq || (pc_link_route() && m_pc_link_msr_delta && BIT(m_sio1_regs[1], 3)));
+#else
 	m_mb->m_pic8259->ir4_w(irq);
+#endif
 }
 
 TIMER_CALLBACK_MEMBER(ibmsimon_state::sio1_tx_done)
@@ -1883,6 +1948,10 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::sio1_rx_irq)
 
 void ibmsimon_state::sio1_rx_byte(u8 data)
 {
+#ifdef __ANDROID__
+	if (pc_link_route())
+		return;
+#endif
 	if (m_phone_ring || m_phone_call)
 		logerror("Simon RF receive %02X ring=%d call=%d state=%02X phase=%u ticks=%u queue=%u\n",
 			data, m_phone_ring, m_phone_call, m_rf_call_state, m_rf_event_phase, m_rf_event_ticks, m_sio1_rx_count);
@@ -1901,6 +1970,34 @@ void ibmsimon_state::sio1_queue_rx_byte(u8 data)
 		m_sio1_rx_irq_timer->adjust(attotime::from_ticks(std::max<u16>(m_sio1_divisor, 1) * 160, 1'843'200));
 }
 
+#ifdef __ANDROID__
+void ibmsimon_state::pc_link_clear_rx()
+{
+	m_sio1_rx_head = m_sio1_rx_tail = m_sio1_rx_count = 0;
+	m_sio1_rx_ready = false;
+	m_sio1_rx_irq_timer->adjust(attotime::never);
+	sio1_update_irq();
+}
+
+void ibmsimon_state::pc_link_poll()
+{
+	u8 bytes[256];
+	const unsigned room = pc_link_route() && m_main_power
+		? std::min<unsigned>(sizeof(bytes), m_sio1_rx.size() - m_sio1_rx_count) : 0;
+	const unsigned received = simon_case::dock.poll(bytes, room);
+	const bool peer = simon_case::dock.peer_connected();
+	if (peer != m_pc_link_peer)
+	{
+		m_pc_link_peer = peer;
+		m_pc_link_msr_delta |= 0x0b; // CTS, DSR and DCD changed.
+		if (!peer && pc_link_route())
+			pc_link_clear_rx();
+		sio1_update_irq();
+	}
+	for (unsigned i = 0; i < received; ++i)
+		sio1_queue_rx_byte(bytes[i]);
+}
+#endif
 
 void ibmsimon_state::modem_response(std::string_view text)
 {
@@ -2001,6 +2098,9 @@ void ibmsimon_state::rf_handset_command(u8 command)
 			m_call_request_sent = true;
 			m_rf_call_state = 0x65;
 			rf_schedule_event(3, 2); // originating
+#ifdef __ANDROID__
+			simon_android_toast("正在呼出");
+#endif
 		}
 		return;
 	}
@@ -2135,7 +2235,11 @@ void ibmsimon_state::cellular_link_command()
 			{
 				cellular_start_ringing(pager);
 				if (!pager)
+#ifdef __ANDROID__
+					simon_android_toast("来电");
+#else
 					popmessage("Virtual 1G incoming call from %s\nRF state: Wait For Answer (6A)", caller.c_str());
+#endif
 			}
 		}
 	}
@@ -2201,7 +2305,11 @@ void ibmsimon_state::cellular_link_command()
 		// raises BIOS event 0400h, which PHONE.EXE treats as a missed call.
 		rf_schedule_event(4, 2); // conversation after the serial response gap
 		if (!m_phone_auto_answering)
+#ifdef __ANDROID__
+			simon_android_toast("已接通");
+#else
 			popmessage("Virtual 1G call connected\nRF state: Conversation (6B)");
+#endif
 	}
 	else if (command == 'H')
 	{
@@ -2240,10 +2348,17 @@ void ibmsimon_state::cellular_link_command()
 			if (was_call)
 				sio1_rx_byte(0x81); // handset/voice channel no longer in use
 			sio1_rx_byte(0x64); // idle
+#ifdef __ANDROID__
+			if (failed_origination)
+				simon_android_toast("未能接通");
+			else if (was_call || was_ringing)
+				simon_android_toast("通话结束");
+#else
 			if (failed_origination)
 				popmessage("Virtual 1G call could not connect");
 			else if (was_call || was_ringing)
 				popmessage("Virtual 1G call ended\nRF state: Idle (64)");
+#endif
 		}
 	}
 	else if (command == 'B')
@@ -2267,7 +2382,11 @@ void ibmsimon_state::cellular_link_command()
 		m_rf_event_phase = 0;
 		sio1_rx_byte(m_rf_call_state);
 		sio1_rx_byte(0x80); // handset in use; no remote answer or microphone uplink
+#ifdef __ANDROID__
+		simon_android_toast("对方忙线");
+#else
 		popmessage("Virtual 1G called subscriber busy\nBusy tone active - press END");
+#endif
 	}
 	else if (command == 'M' && m_cellular_link_line_size >= 3 && m_cellular_link_line[1] == ' ')
 	{
@@ -2410,6 +2529,9 @@ void ibmsimon_state::cellular_link_command()
 		const std::string sender = first == std::string::npos ? "unknown" : page.substr(first + 1, second - first - 1);
 		const std::string message = second == std::string::npos ? "" : page.substr(second + 1);
 		popmessage("AMPS pager message\nFrom: %s\n%s", sender.c_str(), message.c_str());
+#ifdef __ANDROID__
+		simon_android_toast("收到寻呼");
+#endif
 	}
 	else if (command == 'S')
 	{
@@ -2471,9 +2593,14 @@ void ibmsimon_state::cellular_link_command()
 		}
 		acknowledgement.push_back('\n');
 		cellular_link_text(acknowledgement);
+#ifdef __ANDROID__
+		if (m_phone_power && previous_registration > 5 && m_cellular_registration <= 5)
+			simon_android_toast("已入网");
+#else
 		if (changed)
 			popmessage("Virtual 1G profile: %s\nSignal: %u/6  Operator: %s", system.c_str(), m_cellular_signal,
 				reinterpret_cast<const char *>(m_cellular_operator.data()));
+#endif
 	}
 	else if (command == 'V')
 	{
@@ -3836,11 +3963,27 @@ u8 ibmsimon_state::uart1_r(offs_t offset)
 			sio1_update_irq();
 			return 0x02;
 		}
+#ifdef __ANDROID__
+		if (pc_link_route() && m_pc_link_msr_delta && BIT(m_sio1_regs[1], 3))
+			return 0x00;
+#endif
 		return 0x01;
 	}
 	if (offset == 5) return (m_sio1_tx_empty ? 0x60 : 0x00) | (m_sio1_rx_ready ? 0x01 : 0x00);
 	if (offset == 6)
 	{
+#ifdef __ANDROID__
+		if (pc_link_route())
+		{
+			const u8 status = (m_pc_link_peer ? 0xb0 : 0) | m_pc_link_msr_delta;
+			if (!machine().side_effects_disabled())
+			{
+				m_pc_link_msr_delta = 0;
+				sio1_update_irq();
+			}
+			return status;
+		}
+#endif
 		// COM1 is the three-wire RF deck used by PHONE.EXE.  In addition to the
 		// asynchronous RF state bytes, the real deck presents RI while paging and
 		// holds DCD for the lifetime of an established call.  Supplying these on
@@ -3871,6 +4014,11 @@ void ibmsimon_state::uart1_w(offs_t offset, u8 data)
 	{
 		m_sio1_tx_empty = false;
 		m_sio1_thre_irq = false;
+#ifdef __ANDROID__
+		if (pc_link_route())
+			simon_case::dock.transmit(data);
+		else
+#endif
 			rf_receive_byte(data);
 		m_sio1_tx_timer->adjust(attotime::from_ticks(std::max<u16>(m_sio1_divisor, 1) * 160, 1'843'200));
 		sio1_update_irq();
@@ -3970,6 +4118,9 @@ void ibmsimon_state::touch_data_w(u8 data)
 u8 ibmsimon_state::side_buttons_r() const
 {
 	u8 buttons = m_external_buttons->read();
+#ifdef __ANDROID__
+	buttons |= simon_case::side_buttons.load(std::memory_order_relaxed);
+#endif
 	return (BIT(buttons, 1) ? 0 : 0x20) | (BIT(buttons, 2) ? 0 : 0x10);
 }
 
@@ -3997,6 +4148,11 @@ void ibmsimon_state::touch_control_w(u8 data)
 {
 	const u8 previous = m_touch_control;
 	m_touch_control = data;
+#ifdef __ANDROID__
+	// Link PC switches the VG230 COM1 pins from the RF deck to the 33-pin port.
+	if (BIT(previous ^ data, 2))
+		pc_link_clear_rx();
+#endif
 	// The production inverter inhibit is bit 0 of this shared board latch.
 	// Simon BIOS implements its own one-minute timeout and clears this bit;
 	// pen/keyboard activity sets it again.  CFh is deliberately disabled.
@@ -4031,7 +4187,10 @@ const u8 source = m_battery->read();
 TIMER_CALLBACK_MEMBER(ibmsimon_state::battery_sample)
 {
 	// Host queries run at the PMU sampling rate, independent of firmware port reads.
-#if defined(_WIN32)
+#if defined(__ANDROID__)
+	if (m_battery->read() == 2)
+		m_host_battery_low = simon_android_battery_low();
+#elif defined(_WIN32)
 	if (m_battery->read() == 2)
 		m_host_battery_low = osd_windows_battery_low();
 #endif
@@ -4049,6 +4208,141 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::battery_sample)
 	}
 }
 
+#ifdef __ANDROID__
+std::string ibmsimon_state::android_state_file(const char *slot)
+{
+	return std::string(machine().options().state_directory()) + "/" + machine().compose_saveload_filename(slot);
+}
+
+void ibmsimon_state::android_snapshot_tick()
+{
+	constexpr char staging[] = "android-slot-pending";
+	if (machine().save_or_load_pending() || m_android_sleep != sleep_phase::idle)
+		return;
+	if (m_android_snapshot)
+	{
+		bool ok = m_android_snapshot_loaded;
+		if (m_android_snapshot > 1)
+		{
+			const std::string slot = "android-slot-" + std::to_string(m_android_snapshot - 1);
+			ok = !std::rename(android_state_file(staging).c_str(), android_state_file(slot.c_str()).c_str());
+		}
+		m_android_snapshot = 0;
+		simon_case::snapshot_result.store(ok ? 1 : -1);
+		return;
+	}
+	const int action = simon_case::snapshot_request.exchange(0);
+	if (!action)
+		return;
+	m_android_snapshot_loaded = false;
+	if (action >= -11 && action <= -1)
+	{
+		m_android_snapshot = action;
+		machine().schedule_load(action == -1 ? std::string(simon_session::slot) : "android-slot-" + std::to_string(-action - 1));
+		return;
+	}
+	if (action >= 2 && action <= 11)
+	{
+		const std::string pending = android_state_file(staging);
+		auto *card = dynamic_cast<pccard_mitsubishi_sram_device *>(m_pcmcia->get_card_device());
+		if ((!card || card->flush_image()) && (!std::remove(pending.c_str()) || errno == ENOENT))
+		{
+			m_android_snapshot = action;
+			machine().schedule_save(staging);
+			return;
+		}
+	}
+	simon_case::snapshot_result.store(-1);
+}
+
+void ibmsimon_state::android_sleep_tick()
+{
+	if (simon_android_take_sleep_request() && m_android_sleep == sleep_phase::idle)
+	{
+		m_android_deadline = machine().time() + attotime::from_seconds(5);
+		m_android_sleep = sleep_phase::waiting_for_bios;
+		if (m_main_power)
+			pmu_nmi(1); // The real EXT switch lets NAV and the BIOS prepare for suspend.
+	}
+	if (m_android_sleep == sleep_phase::idle)
+		return;
+	if (m_android_sleep == sleep_phase::waiting_for_bios && m_main_power)
+	{
+		if (machine().time() >= m_android_deadline)
+		{
+			m_android_sleep = sleep_phase::idle;
+			simon_android_toast("Simon 未能休眠，请重试");
+		}
+		return;
+	}
+	const std::string pending = android_state_file(simon_session::staging);
+	if (m_android_sleep == sleep_phase::waiting_for_bios)
+	{
+		auto *card = dynamic_cast<pccard_mitsubishi_sram_device *>(m_pcmcia->get_card_device());
+		if ((!card || card->flush_image()) && (!std::remove(pending.c_str()) || errno == ENOENT))
+		{
+			m_android_suspend_time = simon_session::now(simon_android_boot_id());
+			m_android_sleep = sleep_phase::writing;
+			machine().schedule_save(simon_session::staging);
+			return;
+		}
+	}
+	else
+	{
+		if (machine().save_or_load_pending())
+			return;
+		if (simon_session::commit(pending, android_state_file(simon_session::slot), m_android_suspend_time))
+		{
+			m_android_sleep = sleep_phase::idle;
+			machine().schedule_exit();
+			return;
+		}
+	}
+	m_android_sleep = sleep_phase::idle;
+	pmu_resume(1);
+	simon_android_toast("保存失败，请检查存储空间");
+}
+
+void ibmsimon_state::android_restore()
+{
+	const bool resume_default = m_android_restoring || m_android_snapshot == -1;
+	if (m_android_snapshot < 0)
+		m_android_snapshot_loaded = true;
+	if (!resume_default && m_android_snapshot >= 0)
+		return;
+	m_android_restoring = false; // Manual MAME load states retain their exact saved time.
+	auto *card = dynamic_cast<pccard_mitsubishi_sram_device *>(m_pcmcia->get_card_device());
+	if (card && !card->restore_mounted_image())
+		simon_android_toast("无法读取 PC 卡，请重新插入");
+	if (!resume_default)
+		return;
+	const int64_t elapsed = simon_session::elapsed_ms(android_state_file(simon_session::slot),
+		simon_session::now(simon_android_boot_id()));
+	if (elapsed >= 0 && !BIT(m_vg230_regs[0x79], 5))
+	{
+		// Advance the battery-backed binary clock, preserving the user's epoch.
+		// The ROM reconstructs DOS time from this counter on its normal EXT wake.
+		uint64_t seconds = elapsed / 1000;
+		attotime remaining = m_rtc_timer->remaining() - attotime::from_msec(elapsed % 1000);
+		if (remaining <= attotime::zero)
+		{
+			++seconds;
+			remaining += attotime::from_seconds(1);
+		}
+		seconds += m_vg230_regs[0x70] + 60U * m_vg230_regs[0x71] + 3600U * m_vg230_regs[0x72];
+		const unsigned days = (m_vg230_regs[0x73] | (m_vg230_regs[0x74] << 8)) + (seconds / 86400);
+		m_vg230_regs[0x70] = seconds % 60;
+		m_vg230_regs[0x71] = (seconds / 60) % 60;
+		m_vg230_regs[0x72] = (seconds / 3600) % 24;
+		m_vg230_regs[0x73] = days & 0xff;
+		m_vg230_regs[0x74] = (days >> 8) & 0x0f;
+		m_rtc_timer->adjust(remaining, 0, attotime::from_seconds(1));
+	}
+	if (elapsed < 0)
+		simon_android_toast("已恢复存档中的时钟");
+	pmu_resume(1);
+}
+#endif
 
 void ibmsimon_state::pmu_nmi(u8 cause)
 {
@@ -4113,6 +4407,12 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::touch_tick)
 	// after rotation made landscape X about 3.2 times too fast and introduced a
 	// different Y gain.  Native-range landscape ports retain full edge reach
 	// while using the same 16/50 long/short-axis calibration as portrait.
+#ifdef __ANDROID__
+	const unsigned sample = simon_case::pen.load(std::memory_order_relaxed);
+	const u16 x = sample >> 9;
+	const u16 y = (sample >> 1) & 0xff;
+	const bool down = BIT(sample, 0);
+#else
 	const u16 x = m_landscape
 		? std::min<u16>(m_pen_landscape_x->read(), 639)
 		: std::min<u16>(m_pen_x->read(), 639);
@@ -4120,6 +4420,7 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::touch_tick)
 		? std::min<u16>(m_pen_landscape_y->read(), 199)
 		: std::min<u16>(m_pen_y->read(), 199);
 	const bool down = BIT(m_pen_button->read(), 0);
+#endif
 
 	// Keep the visible Simon stylus cursor and the digitizer packet on exactly
 	// the same transformed coordinates.  This also avoids static crosshair-axis
@@ -4224,6 +4525,9 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::voice_tick)
 	const bool voice_path = !fax_or_data && !m_phone_auto_answering
 		&& (m_phone_call || (m_modem_line_offhook && m_modem_voice));
 	const bool talk = voice_path && !m_phone_muted;
+#ifdef __ANDROID__
+	const s16 microphone = simon_android_microphone_sample(talk && !m_voice_input->exists());
+#endif
 	if (!voice_path)
 	{
 		m_voice_tx_count = 0;
@@ -4237,6 +4541,10 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::voice_tick)
 	{
 		if (m_voice_input->exists())
 			sample = std::clamp(m_voice_input->input(), -1.0, 1.0);
+#ifdef __ANDROID__
+		else
+			sample = microphone / 32768.0;
+#endif
 	}
 
 	if (m_dtmf_samples && m_dtmf_digit)
@@ -4298,6 +4606,9 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::voice_tick)
 
 TIMER_CALLBACK_MEMBER(ibmsimon_state::cellular_link_tick)
 {
+#ifdef __ANDROID__
+	pc_link_poll();
+#endif
 	if (!m_rf_supply_low_since.is_never() && machine().time() - m_rf_supply_low_since >= attotime::from_msec(5))
 		rf_power_off();
 	if (m_fax_phase != FX_IDLE && !m_fax_rx_paused && m_fax_ticks && !--m_fax_ticks)
@@ -4345,6 +4656,34 @@ TIMER_CALLBACK_MEMBER(ibmsimon_state::cellular_link_tick)
 
 TIMER_CALLBACK_MEMBER(ibmsimon_state::cellular_tick)
 {
+#ifdef __ANDROID__
+	android_sleep_tick();
+	android_snapshot_tick();
+	if (m_main_power && simon_case::contrast_reset_requested.load(std::memory_order_relaxed)
+		&& BIT(m_vg230_regs[0x04], 7) && (m_map_high[bios_lcd_contrast >> 14] & 0xf0) == 0x90)
+	{
+		// Wait for the firmware to initialize its contrast word before replacing it.
+		auto &program = m_maincpu->space(AS_PROGRAM);
+		const u16 setting = program.read_word(bios_lcd_contrast);
+		if (setting >= lcd_min_contrast && setting <= lcd_max_contrast
+			&& simon_case::contrast_reset_requested.exchange(false, std::memory_order_relaxed))
+		{
+			program.write_word(bios_lcd_contrast, lcd_default_contrast);
+			m_lcd_contrast = lcd_default_contrast;
+			simon_case::contrast_reset_ack = !simon_case::contrast_reset_ack;
+		}
+	}
+	const u32 glass = u32(lcd_glass_color()) & 0x00ffffff;
+	const bool docked = simon_case::dock.attached();
+	simon_case::poll(*m_pcmcia, *m_external_connector,
+		(u32(m_phone_call) << 27) | (glass << 3) | (int(m_backlight_led) << 2)
+			| (int(m_phone_led) << 1) | int(m_power_led));
+	if (docked != simon_case::dock.attached())
+	{
+		m_keyboard_shift = 0;
+		m_keyboard->set_connected(external_connector_type() == EXTERNAL_XT);
+	}
+#endif
 	if (m_rf_event_phase && (!m_rf_event_ticks || !--m_rf_event_ticks))
 	{
 		switch (m_rf_event_phase)
@@ -4659,7 +4998,11 @@ static INPUT_PORTS_START(ibmsimon)
 	PORT_BIT(0x01, IP_ACTIVE_HIGH, IPT_OTHER) PORT_NAME("Simon Power / Resume-Suspend") PORT_CODE(KEYCODE_F10) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(ibmsimon_state::power_button), 0)
 	PORT_BIT(0x02, IP_ACTIVE_HIGH, IPT_OTHER) PORT_NAME("Simon Volume Up") PORT_CODE(KEYCODE_F8) PORT_CODE(KEYCODE_PGUP)
 	PORT_BIT(0x04, IP_ACTIVE_HIGH, IPT_OTHER) PORT_NAME("Simon Volume Down") PORT_CODE(KEYCODE_F7) PORT_CODE(KEYCODE_PGDN)
+#ifdef __ANDROID__
+	PORT_BIT(0x08, IP_ACTIVE_HIGH, IPT_UNUSED) // Android has a fixed portrait touch surface.
+#else
 	PORT_BIT(0x08, IP_ACTIVE_HIGH, IPT_OTHER) PORT_NAME("Rotate Portrait / Landscape") PORT_CODE(KEYCODE_F9) PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(ibmsimon_state::orientation_button), 0)
+#endif
 
 	PORT_START("CELLULAR_SYSTEM")
 	PORT_CONFNAME(0x07, 0x00, "Virtual 1G Registration")
@@ -4671,7 +5014,7 @@ static INPUT_PORTS_START(ibmsimon)
 	PORT_CONFSETTING(0x05, "Alternate Roam")
 
 	PORT_START("MAIN_BATTERY")
-#if defined(_WIN32)
+#if defined(__ANDROID__) || defined(_WIN32)
 	PORT_CONFNAME(0x03, 2, "Main Battery")
 	PORT_CONFSETTING(2, "Follow Host Battery")
 #else

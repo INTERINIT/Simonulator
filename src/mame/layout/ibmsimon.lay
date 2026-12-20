@@ -43,4 +43,7 @@
 			<orientation rotate="270" />
 		</screen>
 	</view>
+	<view name="Simon Android" showpointers="no">
+		<screen index="0"><bounds x="0" y="0" width="200" height="640" /></screen>
+	</view>
 </mamelayout>
