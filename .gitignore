@@ -29,3 +29,6 @@ comments/
 .idea/
 Thumbs.db
 Desktop.ini
+
+# Published software cards contain only our own applications and generated FAT data.
+!/releases/cards/*.bin
