@@ -1,0 +1,15 @@
+PASS RF power: attachment is not registration; call/page gating, idempotent N, active-call power-off, re-registration
+PASS RF power: independent RJ11 data survives RF cycling; cellular data does not
+PASS RJ11 voice: off-hook, held/repeated DTMF, interdigit timer, mobile alert, isolated connect/audio/release
+PASS RJ11 voice: local release, RF-off destination rejection, active RF/data conflict safety
+PASS incoming RJ11: distinct/stable line number; RF-off RI cadence 2.00s/4.02s, physical answer and audio
+PASS incoming RJ11: caller cancellation, on-hook rejection, ring unplug and absent-line busy
+PASS wireline-to-wireline: independent PCM without RF/SAT, real busy, connected unplug release
+PASS endpoint independence: RF off preserves incoming line; jack unplug preserves RF call; socket close releases peer
+PASS single tones including 953 Hz rejected, all 16 DTMF pairs detected, PCM unchanged
+PASS streaming Class 1 carrier: 32768 bytes with receiver pacing
+PASS 1002->1003: alert 0.375s, connect 0.047s, PCM 7920 Hz
+PASS streaming Class 1 carrier: 32768 bytes with receiver pacing
+PASS 1003->1002: alert 0.422s, connect 0.031s, PCM 8080 Hz
+PASS pager: PCM delivery/release without registration or operator profile
+PASS backpressure: 307200 bytes echoed intact through a 4 KiB receive window

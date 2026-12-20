@@ -1,0 +1,22 @@
+[
+  {
+    "name": "ibmsimon.zip",
+    "bytes": 996765,
+    "sha256": "af2488b4fab322296a6916fff927c852ff4c91b9ee1dfc92344587e8a10001b3"
+  },
+  {
+    "name": "Simon-AMPS-Switch.zip",
+    "bytes": 2932847,
+    "sha256": "befa4064f642c40cf3f7edf71d6d806ddd82c0a272a8c18621a227c16ccde72e"
+  },
+  {
+    "name": "Simonulator-1.0.1-20261129.apk",
+    "bytes": 24082914,
+    "sha256": "6f027eda024136991c9990d64994ea71075fc3e8dc5875d969b989ebe49d9b79"
+  },
+  {
+    "name": "Simonulator-Windows.zip",
+    "bytes": 19745481,
+    "sha256": "478089c826adcfb3bfed98d4d35ee899edde804b84406ed1fdf9fa48c9c7a476"
+  }
+]
