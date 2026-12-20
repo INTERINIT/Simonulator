@@ -16,7 +16,7 @@ Simonulator is a MAME-based simulator designed to emulate IBM Simon and reproduc
 For information about IBM Simon, please refer to [Wikipedia Page](https://en.wikipedia.org/wiki/IBM_Simon).
 
 ## 📚Current progress
-As of August 24, 2026, the project has achieved the following progress.<br />
+As of December 20, 2026, the project has achieved the following progress.<br />
 <br />
 Completed:<br />
 
@@ -30,15 +30,15 @@ Completed:<br />
 * The beeping sound
 * Physical buttons
 * Standby mode
+* Emergency call (911)
+* Phone functionality (mostly complete; now you can answer calls and stay on the line).
 
 Initially achieved:<br />
 
-* Phone functionality (mostly complete; now you can answer calls and stay on the line).
 * Serial port on the bottom of the device
-* Mail and Fax
+* Mail and Fax (Need More Test)
 
 Not yet realized:<br />
-* Emergency call (will report an error)
 * ~You tell me~
 
 
