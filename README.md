@@ -20,7 +20,7 @@ As of December 20, 2026, the project has achieved the following progress.<br />
 <br />
 Completed:<br />
 
-* VG239's two ROM mappings
+* VG230's two ROM mappings
 * Correct aspect ratio and orientation
 * Analog touchscreen input
 * Backlighting system
